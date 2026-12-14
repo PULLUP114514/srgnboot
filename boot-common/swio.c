@@ -11,8 +11,15 @@
 /* Additional 24 MHz timer waits, not physical pulse widths; see PXLogic captures. */
 #define SWIO_ONE_TICKS 1u
 #define SWIO_ZERO_TICKS 16u
+#ifdef CH32_SWIO_USB_BRIDGE
+#define SWIO_HIGH_TICKS 4u
+#define SWIO_READ_LOW_TICKS 2u
+#define SWIO_SAMPLE_TICKS 4u
+#else
 #define SWIO_HIGH_TICKS 1u
+#define SWIO_READ_LOW_TICKS 0u
 #define SWIO_SAMPLE_TICKS 2u
+#endif
 static uint32_t frame_low, frame_high, frame_input, frame_output;
 
 #ifdef SWIO_TEST
@@ -159,6 +166,8 @@ bool swio_read(uint8_t reg, uint32_t *value)
     uint32_t result = 0;
     for (unsigned i = 0; i < 32; ++i) {
         bit_store(PG_DATA, frame_low);
+        /* A short turnaround pulse can be missed by the target, shifting the reply. */
+        bit_wait(SWIO_READ_LOW_TICKS);
         bit_store(PG_CFG1, frame_input);
         bit_wait(SWIO_SAMPLE_TICKS);
         result = (result << 1) | line_high();
