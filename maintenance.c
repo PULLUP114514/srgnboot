@@ -182,17 +182,20 @@ struct runtime_frame {
 };
 _Static_assert(sizeof(struct runtime_frame) == sizeof(struct frame), "runtime frame size");
 
-static int runtime_request(u32 seq, u32 *epoch, const char *command, const char *expected)
+static int runtime_frame_request(u32 seq, u32 *epoch, const char *command, const char *expected, unsigned offset)
 {
     struct runtime_frame *request = (void *)(FIT_RAM + FIT_MAX);
     struct runtime_frame *reply = request + 1;
-    unsigned op = command ? 4 : 1;
+    unsigned op = command ? 4 : offset ? 8 : 1;
     memset(request, 0, sizeof(*request));
     request->magic = RUNTIME_MAGIC;
     request->version = 1;
     request->seq = seq;
     request->op = op;
-    if (command) {
+    if (op == 8) {
+        request->epoch = *epoch;
+        request->result_or_length = offset - 1;
+    } else if (command) {
         request->epoch = *epoch;
         request->result_or_length = strlen(command);
         memcpy(request->data, command, request->result_or_length);
@@ -209,13 +212,36 @@ static int runtime_request(u32 seq, u32 *epoch, const char *command, const char 
             reply->op != (op | 0x80000000u) ||
             reply->crc != crc32(0, (const u8 *)reply, offsetof(struct runtime_frame, crc)))
             continue;
-        if (!reply->epoch || (command && reply->epoch != *epoch) || reply->result_or_length ||
+        if (!reply->epoch || (op != 1 && reply->epoch != *epoch) || reply->result_or_length ||
             (expected && memcmp(reply->data, expected, strlen(expected) + 1)))
             return -EPROTO;
         *epoch = reply->epoch;
         return 0;
     } while (counter_ticks() < deadline);
     return -ETIMEDOUT;
+}
+
+static int runtime_request(u32 seq, u32 *epoch, const char *command, const char *expected)
+{
+    return runtime_frame_request(seq, epoch, command, expected, 0);
+}
+
+int falcon_touch_fetch(uint8_t *image, unsigned size)
+{
+    struct runtime_frame *reply = (void *)(FIT_RAM + FIT_MAX + sizeof(struct runtime_frame));
+    u32 seq = ((u32)counter_ticks() & 0x7fffffffu) + 1, epoch = 0;
+    if (runtime_request(seq++, &epoch, NULL, NULL))
+        return -EIO;
+    for (unsigned pos = 0; pos < size;) {
+        if (runtime_frame_request(seq++, &epoch, NULL, NULL, pos + 1))
+            return -EIO;
+        unsigned n = reply->reserved[5];
+        if (!n || n > sizeof(reply->data) || n > size - pos)
+            return -EBADMSG;
+        memcpy(image + pos, reply->data, n);
+        pos += n;
+    }
+    return 0;
 }
 
 int falcon_report_boot_screen(bool lit)

@@ -13,7 +13,7 @@
 
 static const char *identity;
 static bool corrupt_sbi;
-static bool corrupt_screen, missing_mixer;
+static bool corrupt_tree, missing_mixer;
 static int panel_stops;
 
 void epass_panel_stop(void)
@@ -21,20 +21,13 @@ void epass_panel_stop(void)
 	++panel_stops;
 }
 
-int falcon_touch_check(const void *fit)
-{
-	assert(fdt_path_offset(fit, "/images/touch-fr4") >= 0);
-	return 0;
-}
-
 static void damage_display_fit(void *fit)
 {
 	int len;
-	int node = fdt_path_offset(fit, corrupt_screen ? "/images/fdt-screen-boe_035" :
-							 "/images/fdt-base-n0.5");
+	int node = fdt_path_offset(fit, "/images/fdt-srgncity");
 	char *image = fdt_getprop_w(fit, node, "data", &len);
 	assert(image && len > 0);
-	if (corrupt_screen) {
+	if (corrupt_tree) {
 		image[0] ^= 1;
 		return;
 	}
@@ -56,20 +49,15 @@ static void damage_display_fit(void *fit)
 int falcon_nand_read(unsigned base, unsigned span, unsigned offset, void *dst, unsigned size)
 {
 	assert(offset <= span && size <= span - offset);
-	if (base == 0x140000) {
-		memset(dst, 0xff, size);
-		memcpy(dst, identity, strlen(identity));
-		return 0;
-	}
 	const bool sbi = base == 0x40000;
-	assert(sbi || base == 0x160000);
+	assert(sbi || base == 0x140000);
 	const bool kernel = !sbi && offset >= 0x100000;
 	FILE *f = fopen(sbi ? "opensbi.itb" : kernel ? "kernel.itb" : "dtbs.itb", "rb");
 	assert(f);
 	assert(!fseek(f, kernel ? offset - 0x100000 : offset, SEEK_SET));
 	assert(fread(dst, 1, size, f) == size);
 	assert(!fclose(f));
-	if (!sbi && !kernel && offset == 2048 && (corrupt_screen || missing_mixer))
+	if (!sbi && !kernel && offset == 2048 && (corrupt_tree || missing_mixer))
 		damage_display_fit((char *)dst - offset);
 	if (sbi && corrupt_sbi && offset == 2048)
 		((unsigned char *)dst)[0] ^= 1;
@@ -95,16 +83,25 @@ int main(int argc, char **argv)
 	assert(argc == 2 && !chdir(argv[1]));
 	assert(mmap((void *)FALCON_SBI_ADDR, 64 << 20, PROT_READ | PROT_WRITE,
 		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == (void *)FALCON_SBI_ADDR);
-	identity = "device_rev=n0.5\r\nscreen=boe_035\nextracmd=example=1";
-	bool display;
+	identity = "platform=srgncity\r\nmodel=ArkEPassNext R0.6\nextracmd=example=1";
+	for (unsigned v = 0; v < 3; ++v) {
+		char field[] = "verbose=0\r\n";
+		field[8] += v;
+		assert(!falcon_read_identity(field) && falcon_verbose == v);
+	}
+	assert(!falcon_read_identity("verbose=22") && falcon_verbose == 1);
+	assert(!falcon_read_identity("") && falcon_verbose == 1);
 	struct falcon_boot_info info;
 	falcon_prefetch_kernel();
-	assert(!falcon_read_identity(&display) && display && !falcon_load(display, &info));
+	assert(!falcon_read_identity(identity) && !falcon_load(true, &info));
 	assert(info.display_active && info.dt_fit_bytes && info.sbi_fit_bytes && info.kernel_fit_bytes);
-	assert(!strcmp(falcon_board_revision(), "n0.5"));
+	assert(!strcmp(falcon_model(), "ArkEPassNext R0.6"));
 	image_matches("fw_dynamic.bin", FALCON_SBI_ADDR);
 	image_matches("Image", FALCON_KERNEL_ADDR);
 	void *dt = (void *)FALCON_DTB_ADDR;
+	assert(!strcmp(fdt_getprop(dt, 0, "model", NULL), "ArkEPassNext R0.6"));
+	assert(!strcmp(fdt_getprop(dt, 0, "srgn,platform", NULL), "srgncity"));
+	assert(fdt_node_offset_by_compatible(dt, -1, "rhodesisland,epassnext-panel") >= 0);
 	int chosen = fdt_path_offset(dt, "/chosen");
 	assert(fdt_getprop(dt, chosen, "srgn,keep-boot-display", NULL));
 	const char *args = fdt_getprop(dt, chosen, "bootargs", NULL);
@@ -142,34 +139,40 @@ int main(int argc, char **argv)
 	assert(fdt_path_offset(dt, "/soc/timer@14000000") >= 0);
 
 	identity = "extracmd=console=ttyS3,9600n8\n";
-	assert(!falcon_read_identity(&display) && !falcon_load(false, &info) && !falcon_fast_console_tree());
-	identity = "screen=unfitted\n";
-	assert(!falcon_read_identity(&display) && !display && !falcon_load(display, &info));
+	assert(!falcon_read_identity(identity) && !falcon_load(false, &info) && !falcon_fast_console_tree());
+	identity = "platform=srgncity\nmodel=ArkEPassNext R0.5\n";
+	assert(!falcon_read_identity(identity) && !falcon_load(false, &info));
+	assert(!strcmp(fdt_getprop(dt, 0, "model", NULL), "ArkEPassNext R0.5"));
 	chosen = fdt_path_offset(dt, "/chosen");
 	assert(!fdt_getprop(dt, chosen, "srgn,keep-boot-display", NULL));
 	assert(!strstr(fdt_getprop(dt, chosen, "bootargs", NULL), "example=1"));
 	identity = "";
-	assert(!falcon_read_identity(&display) && display && !falcon_load(false, &info));
+	assert(!falcon_read_identity(identity) && !falcon_load(false, &info));
+	assert(!strcmp(fdt_getprop(dt, 0, "model", NULL), "ArkEPassNext"));
 	chosen = fdt_path_offset(dt, "/chosen");
 	assert(!fdt_getprop(dt, chosen, "srgn,keep-boot-display", NULL));
 	assert(fdt_path_offset(dt, "/reserved-memory/splash-fb@43a00000") < 0 && !panel_stops);
-	corrupt_screen = true;
-	assert(!falcon_read_identity(&display) && display && !falcon_load(display, &info));
-	assert(panel_stops == 1 && !info.display_active);
-	assert(fdt_path_offset(dt, "/reserved-memory/splash-fb@43a00000") < 0);
-	corrupt_screen = false;
+	corrupt_tree = true;
+	assert(!falcon_read_identity(identity) && falcon_load(true, &info) == -41);
+	corrupt_tree = false;
+	identity = "platform=srgncity\nmodel=ArkEPassNext R0.6\n";
 	missing_mixer = true;
-	assert(!falcon_read_identity(&display) && display && !falcon_load(display, &info));
-	assert(panel_stops == 2);
+	assert(!falcon_read_identity(identity) && !falcon_load(true, &info));
+	assert(panel_stops == 1 && !info.display_active);
+	assert(!strcmp(fdt_getprop(dt, 0, "model", NULL), "ArkEPassNext R0.6"));
 	assert(fdt_path_offset(dt, "/reserved-memory/splash-fb@43a00000") < 0);
 	assert(fdt_path_offset(dt, "/soc/other@5100000") >= 0);
 	missing_mixer = false;
-	identity = "device_rev=bad\n";
-	assert(falcon_read_identity(&display) < 0);
-	identity = "interface=unknown\n";
-	assert(!falcon_read_identity(&display) && falcon_load(display, &info) < 0);
+	identity = "platform=bad\n";
+	assert(falcon_read_identity(identity) < 0);
+	identity = "future_key=value\n";
+	assert(!falcon_read_identity(identity) && !falcon_load(true, &info));
+	assert(!strcmp(fdt_getprop(dt, fdt_path_offset(dt, "/chosen"), "srgn,bootinfo", NULL), identity));
+	char malformed[SRGN_BOOTINFO_SIZE];
+	memset(malformed, 1, sizeof(malformed));
+	assert(falcon_read_identity(malformed) < 0);
 	identity = "";
 	corrupt_sbi = true;
-	assert(!falcon_read_identity(&display) && display && falcon_load(display, &info) == -17);
-	puts("Falcon payload, identity, overlays, headless boot and CRC checks passed");
+	assert(!falcon_read_identity(identity) && falcon_load(true, &info) == -17);
+	puts("Falcon payload, identity, handoff, headless boot and CRC checks passed");
 }

@@ -24,11 +24,15 @@ struct boot_screen_colors { uint8_t index[BOOT_INKS]; };
 #define BOOT_SEGMENT_WIDTH 162u
 #define BOOT_SEGMENT_PITCH (BOOT_SEGMENT_WIDTH + 8u)
 struct falcon_boot_info;
+void boot_log_init(struct boot_screen_colors colors);
+void boot_log_put(char ch);
+void boot_screen_bootinfo(uint32_t *palette, struct boot_screen_colors colors, const char *info);
+void boot_screen_touch(uint32_t *palette, struct boot_screen_colors colors, const char *signature);
 
 enum logo_source boot_logo_unpack(const uint8_t *egon, unsigned expected_offset,
                                   unsigned limit, uint32_t *dest);
 struct boot_screen_colors boot_screen_draw(uint32_t *palette, enum logo_source source,
-                                          const char *revision, unsigned dram_mib,
+                                          const char *model, unsigned dram_mib,
                                           const char *nand, const uint32_t sid[4]);
 void boot_screen_status(uint32_t *palette, struct boot_screen_colors colors,
                         const char *message, const char *detail);

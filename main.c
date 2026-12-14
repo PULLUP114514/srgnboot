@@ -6,10 +6,13 @@
 #include "maintenance.h"
 #include "boot_logo.h"
 #include "touch-io.h"
+#include "touch.h"
+#include "touch-meta.h"
 #ifdef SRGNBOOT_QC_DDR
 #include "ch32_flash.h"
 #endif
 #include <libfdt.h>
+#include <string.h>
 
 #define CCU_BASE 0x02001000UL
 #define UART3 0x02500c00UL
@@ -21,6 +24,10 @@ extern const u8 __logo_append[], __stack_bottom[];
 static u64 entry_ticks;
 static bool display_ready;
 static struct boot_screen_colors screen_colors;
+static bool log_active;
+static char early_log[192];
+static unsigned early_len;
+static void cache_publish(void);
 
 static void uart_divisor(unsigned divisor)
 {
@@ -43,6 +50,13 @@ static void putc_uart(char c)
     while (!(readl(UART3 + 0x14) & BIT(5)))
         ;
     writel(c, UART3);
+    if (log_active) {
+        boot_log_put(c);
+        if (c == '\n')
+            cache_publish();
+    } else if (early_len < sizeof(early_log)) {
+        early_log[early_len++] = c;
+    }
 }
 
 static void puts_uart(const char *s)
@@ -123,7 +137,12 @@ static void cache_publish(void)
 void falcon_touch_status(const char *message, const char *detail)
 {
     falcon_payload_mark(message);
-    if (display_ready) {
+    if (log_active) {
+        if (detail) {
+            puts_uart(detail);
+            puts_uart("\r\n");
+        }
+    } else if (display_ready && falcon_verbose) {
         boot_screen_status((void *)LOGO_PALETTE_ADDR, screen_colors, message, detail);
         cache_publish();
     }
@@ -134,7 +153,7 @@ void falcon_boot_sbi(ulong next_addr, ulong dtb)
     const struct {
         ulong magic, version, next_addr, next_mode, options, boot_hart;
     } fw = { 0x4942534f, 2, next_addr, 1,
-             next_addr == FALCON_KERNEL_ADDR ? SBI_SCRATCH_NO_BOOT_PRINTS : 0, 0 };
+             next_addr == FALCON_KERNEL_ADDR && !log_active ? SBI_SCRATCH_NO_BOOT_PRINTS : 0, 0 };
     typedef void (*sbi_entry)(ulong, ulong, const void *);
     const volatile ulong *p = (const volatile ulong *)__stack_bottom;
     extern const u8 __stack_top[];
@@ -167,6 +186,9 @@ static ulong dram_init(void)
 
 void falcon_dram_for_fel(void)
 {
+    /* The FEL DRAM entry bypasses normal BSS initialization. */
+    log_active = false;
+    early_len = sizeof(early_log);
     uart_init();
 #ifdef SRGNBOOT_QC_DDR
     if (readl(0x20050) == 0x5143544b) {
@@ -208,12 +230,25 @@ static bool start_display(unsigned dram_mib)
     u32 sid[4];
     for (unsigned i = 0; i < sizeof(sid) / sizeof(sid[0]); ++i)
         sid[i] = readl(SID_CHIP_ID + i * sizeof(sid[0]));
-    screen_colors = boot_screen_draw(palette, source, falcon_board_revision(), dram_mib,
+    screen_colors = boot_screen_draw(palette, source, falcon_model(), dram_mib,
                                      falcon_nand_model(), sid);
+    if (falcon_verbose == 1)
+        boot_screen_bootinfo(palette, screen_colors, srgn_bootinfo);
+    if (falcon_verbose == 2) {
+        boot_log_init(screen_colors);
+        log_active = true;
+        puts_uart(srgn_bootinfo);
+        size_t len = strlen(srgn_bootinfo);
+        if (len && srgn_bootinfo[len - 1] != '\n')
+            puts_uart("\r\n");
+        for (unsigned i = 0; i < early_len; ++i)
+            boot_log_put(early_log[i]);
+    }
     falcon_payload_mark(source == LOGO_CUSTOM ? "logo-custom-c8" :
                         source == LOGO_BAD ? "logo-bad-bios-c8" : "logo-bios-c8");
     cache_publish();
     if (!epass_panel_start_c8(LOGO_FB_ADDR, palette, falcon_prefetch_kernel)) {
+        log_active = false;
         falcon_payload_mark("panel-failed");
         return false;
     }
@@ -227,7 +262,17 @@ void falcon_main(u64 start, unsigned entry_mode)
     uart_init();
 #ifdef SRGNBOOT_QC_DDR
     if (entry_mode == 2) {
+        /* Raise CPU clock from 24 MHz HOSC to PLL_CPU / 2 (504 MHz) for fast gunzip/boot. */
+        clrsetbits_le32(CCU_BASE + 0xd00, (7u << 24) | 31u, (5u << 24) | 1u);
         cache_enable();
+        if (readl(0x20058) == 0x5143475au) {
+            unsigned gz_len = readl(0x2005c);
+            if (!gz_len || gz_len > (8u << 20))
+                falcon_fail("qc-kernel-size", -1);
+            if (falcon_gunzip((const void *)0x43800000UL, gz_len,
+                              (void *)FALCON_KERNEL_ADDR, 30u << 20) <= 0)
+                falcon_fail("qc-kernel-gunzip", -1);
+        }
         falcon_boot_sbi(FALCON_KERNEL_ADDR, FALCON_DTB_ADDR);
     }
 #endif
@@ -235,6 +280,10 @@ void falcon_main(u64 start, unsigned entry_mode)
         cache_enable();
         falcon_maintenance_fel();
     }
+#ifdef SRGNBOOT_QC_DDR
+    /* QC runs only via FEL; keep the normal NAND/display path out of its SRAM image. */
+    falcon_fail("qc-entry", -1);
+#endif
     falcon_payload_mark("entry");
     unsigned dram_mib = dram_init() >> 20;
     cache_enable();
@@ -252,17 +301,34 @@ void falcon_main(u64 start, unsigned entry_mode)
     if (rc)
         falcon_fail("nand-init-failed", rc);
     falcon_payload_mark("nand-quad");
-    bool boot_display;
-    rc = falcon_read_identity(&boot_display);
+    rc = falcon_read_identity(srgn_bootinfo);
     if (rc)
-        falcon_fail("bootenv-failed", rc);
-    display_ready = boot_display && start_display(dram_mib);
+        falcon_fail("bootinfo-failed", rc);
+    display_ready = start_display(dram_mib);
     if (bmc_boot && falcon_report_boot_screen(display_ready))
         falcon_payload_mark("bmc-screen-unacknowledged");
+    int touch_rc = bmc_boot ? falcon_touch_check((void *)0x41000000UL) : -1;
     struct falcon_boot_info info;
     rc = falcon_load(display_ready, &info);
     if (rc)
         falcon_fail("load-failed", rc);
+    void *fdt = (void *)FALCON_DTB_ADDR;
+    int node = fdt_path_offset(fdt, "/chosen");
+    fdt32_t touch_state[] = { cpu_to_fdt32(FR4_VERSION), cpu_to_fdt32(touch_actual),
+                              cpu_to_fdt32(touch_rc != 0) };
+    fdt_setprop(fdt, node, "srgn,touch-version", touch_state, sizeof(touch_state));
+    char touch_signature[TOUCH_SIGNATURE_HEX_SIZE];
+    falcon_touch_bus_init();
+    bool touch_identified = falcon_touch_read_signature(touch_signature);
+    if (touch_identified) {
+        void *dt = (void *)FALCON_DTB_ADDR;
+        int chosen = fdt_path_offset(dt, "/chosen");
+        if (fdt_setprop_string(dt, chosen, "srgn,touch-signature", touch_signature))
+            falcon_payload_mark("touch-signature-handoff-skipped");
+    }
+    if (info.display_active && falcon_verbose)
+        boot_screen_touch((void *)LOGO_PALETTE_ADDR, screen_colors,
+                          touch_identified ? touch_signature : NULL);
     /* D1s MBUS port 4 serves the VE. Only CFG0[3:2] sets its QoS class. */
     setbits_le32(MBUS_VE_CFG0, MBUS_QOS_HIGHEST);
     void *fast = bmc_boot ? falcon_fast_console_tree() : NULL;
@@ -280,9 +346,12 @@ void falcon_main(u64 start, unsigned entry_mode)
             halt();
         }
     }
-    if (info.display_active) {
+    log_active = log_active && info.display_active;
+    if (info.display_active && falcon_verbose) {
         void *dt = (void *)FALCON_DTB_ADDR;
         int fb = fdt_path_offset(dt, "/chosen/framebuffer@43a01000");
+        if (log_active && fdt_setprop_inplace_u32(dt, fb, "srgn,boot-console-v1", 0x43a00000))
+            log_active = false;
         const fdt32_t progress[] = {
             cpu_to_fdt32(BOOT_FOOTER_OFFSET), cpu_to_fdt32(BOOT_FOOTER_BYTES),
             cpu_to_fdt32(screen_colors.index[SBI_PENDING]),

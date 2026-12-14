@@ -1,12 +1,12 @@
 # srgnboot
 
-`srgnboot` 是 ePass R0.5 的 D1s 首级启动程序。ESP32-C3 的 BMC 应用内嵌
+`srgnboot` 是 ePass `srgncity` 平台的 D1s 首级启动程序。ESP32-C3 的 BMC 应用内嵌
 `srgnboot.bin`，上电时通过 SPI0 模拟 NAND 供 D1s BootROM 读取。首级在
 SRAM 中运行，初始化 DDR2，探测 BMC 维护请求，在正常启动时通过 SPI1 访问物理 NAND。
 
 ## 构建
 
-在 eprv 工作区根目录直接构建，默认复用相邻 Buildroot 已构建的 RISC-V
+在 eprv 工作区根目录直接构建，需要配套的 `ch32-touch.bin`（可用 `TOUCH_IMAGE` 指定），默认复用相邻 Buildroot 已构建的 RISC-V
 工具链、dtc、zlib 和 libfdt 源码。产物位于 `srgnboot/build/`。
 
 ```sh
@@ -29,7 +29,7 @@ Buildroot 仍提供 `srgnboot` 构建入口。更新发布镜像并重新嵌入 
 从 eprv 工作区根目录执行以下命令。
 
 ```sh
-make -C buildroot-next srgnboot-rebuild
+make -C buildroot-next ch32-touch-firmware-rebuild srgnboot-rebuild
 make -C buildroot-next epass-bmc-firmware-rebuild
 ```
 
@@ -37,16 +37,15 @@ make -C buildroot-next epass-bmc-firmware-rebuild
 
 ## 正常启动
 
-首级读取 `bootenv` 的板型和屏型。BOE 面板默认显示黑底仿 BIOS 画面，
-包括 ePass next、板号、DDR2 容量、SPI1 NAND 型号和 D1s eFuse 的 128 位
+首级从 eGON 首页的 bootinfo 读取固定的 `platform=srgncity` 和 BMC 从 NVS 取得的 `model`。
+型号只用于显示，未配置或从 FEL 直启时显示 `ArkEPassNext`。BOE 面板默认显示黑底仿 BIOS 画面，
+包括 ePass next、型号、DDR2 容量、SPI1 NAND 型号和 D1s eFuse 的 128 位
 SID 芯片 ID，右上角显示 RHODES megatrends、srgnboot 版本和部门署名。
 完成正常启动镜像加载后，左侧显示三个 FIT 的大小和 OpenSBI 跳转地址。有效的 eGON 自定义图照常显示在
 屏幕中央，上方留给文字。触控板在 I²C 和 SWIO 均未回应时，首级在板子信息下方
 显示 `NO TouchPad!` 和 `Please press key or
-touch to continue........`，随后直接继续启动。
-随后它从
-`boot` 分区的 `dtbs.itb` 组装板级、屏幕、接口和扩展设备树，校验 CH32
-触控固件并按需修复。它从 `opensbi` 分区校验并装入 `opensbi.itb`，再从
+touch to continue........`，随后等待 10 秒再继续启动。
+首级对照内置的版本与 SHA-256 检查 CH32。需升级或修复时，通过 SPI0 运行协议 op 8 分块读取 BMC 内嵌固件，在 DDR 校验后写入，实读版本与目标、错误标志通过设备树 `srgn,touch-version` 交给 Linux。随后从 `boot` 中读取 `/images/fdt-srgncity`，校验其根属性 `srgn,platform`。设备树已包含 BOE 面板配置，完成帧缓冲交接后将型号写入根节点 `model`。首级从 `opensbi` 分区校验并装入 `opensbi.itb`，再从
 `boot` 分区偏移 1 MiB 处加载内核 FIT，将 Linux 解压至 `0x40200000`。
 BOE 面板执行 Sleep Out 后规定的 120 ms 等待期间，首级会预读内核 FIT 的
 前 768 KiB。预读失败会在正式加载时重新读取，完整 FIT、CRC32 和解压后
@@ -54,13 +53,23 @@ BOE 面板执行 Sleep Out 后规定的 120 ms 等待期间，首级会预读内
 正常 Linux 分支在内核装载成功后将 D1s MBUS 端口 4（VE）的 QoS 设置为
 最高档 3。首级对 `0x03102250` 做读改写，仅置位 `[3:2]`，各端口的
 访问优先级和带宽限制沿用 DRAM 初始化值。进入维护 U-Boot 的路径独立。
-正常启动使用 OpenSBI 的 FW_DYNAMIC 选项省去
-串口上的平台和 HART 横幅。RAM 维护 U-Boot 启动时仍可看到该横幅。
+BMC 的静态 `verbose` 默认是 1。0 档只显示居中 Logo，无有效图时使用
+`ePASS next` 字标。1 档在 SoC efuse 后显示触控 Chip ID 和 UID，再列出
+BMC 的 `key=value`、FIT 大小和跳转地址。2 档从 chip 行（y=78）到
+进度条上方（y=1199）共用 51 行，触控标识读到后追加到首级日志，
+其后接续 OpenSBI 的平台与 HART 输出及内核 printk。
+顶部品牌和进度条保留，中间图随日志覆盖。
+正常启动只在 2 档且显示交接有效时打开 OpenSBI 启动打印，维护 U-Boot 使用自己的打印设置。
+正常启动读取到的触控标识通过 `/chosen/srgn,touch-signature` 交给 Linux。
 
 已启动的显示通过 `/chosen` 下的 `rhodesisland,epass-c8-framebuffer`
 节点和 mixer0 的 IOMMU 映射交给 Linux。首个可见原生图层为 YUV 视频时，
 Linux 在 VI 上方保留原 C8 开机图，随面板刷新淡出；原生 UI 先就绪时直接接管。
 Linux 确认换帧和 DMA 停止访问启动缓冲后，撤销该恒等映射并回收 904 KiB。
+2 档由 `srgn,boot-console-v1` 指向保留区开头的光标、前景/背景索引和
+5×7 字模。OpenSBI 在启动域之前结束镜像，Linux 在 core initcall 中回放
+printk 并继续写入。mixer 提交首个可见原生图层前注销屏幕 console，
+等待写入结束后解除 CPU 映射。
 点屏失败时 Linux 重新初始化面板。若显示已经启动但设备树交接失败，首级关闭
 背光与扫描，从原始基树重建设备树，再启动内核。
 
@@ -68,7 +77,7 @@ Linux 确认换帧和 DMA 停止访问启动缓冲后，撤销该恒等映射并
 
 BootROM 通过 SPI0 把组合 eGON 一次读到 SRAM `0x20000`。Logo 是一个最多
 65,536 字节的 gzip 成员。解压数据依次为 256 个小端 ARGB8888 色表项
-（alpha 均为 255）及 720 × 1280 个 C8 索引，直接落在 DDR。
+（alpha 均为 255）及 480 × 480 个 C8 索引，解压后居中绘制到 DDR 帧缓冲。
 色表从 `0x43a00c00` 开始，像素从 `0x43a01000` 开始，行距 720 字节。
 首级将 UI1 overlay 0 配为格式 `0x1b`，视频启动后打开 ATTR.bit3，
 把色表写入 `0x05103400`，关掉写窗口并等待一帧后开背光。
@@ -80,6 +89,10 @@ BootROM 通过 SPI0 把组合 eGON 一次读到 SRAM `0x20000`。Logo 是一个�
 链接和打包阶段均检查最大资产不会进入 `0x3e000..0x40000` 的 8 KiB 栈。
 组合 eGON 的长度向上对齐到 1 KiB，末尾补零。
 
+BMC 在 `+0x80` 开始的 768 字节区域填入 bootinfo。该区域位于固定入口之后，
+签名和长度位于 `+0x78`。板级信息与 Logo 都计入 BootROM 校验和。
+字段、扩展方式和 Linux 读取入口见[启动手册](../docs/boot-and-images.md)。
+
 UART 的 `logo-custom-c8`、`logo-bios-c8`、`logo-bad-bios-c8` 分别表示
 在文字画面中显示自定义图、仅显示文字，以及自定义图无效时仅显示文字。
 `stack high-water bytes` 给出本次正常启动或维护跳转前观察到的栈占用。
@@ -87,7 +100,7 @@ UART 的 `logo-custom-c8`、`logo-bios-c8`、`logo-bad-bios-c8` 分别表示
 UART3 上电速率为 115200。正常 NAND 启动时，首级在 Linux 镜像就绪后
 通过 SPI0 查询本轮 BMC epoch，确认双方支持并确认切速后以 500000 输出
 `FALCON uart-500000`。传给 OpenSBI 和 Linux 的设备树同步设置 UART3
-速率，getty 沿用内核配置。bootenv 显式改用其他控制台、直接 FEL 调试和
+速率，getty 沿用内核配置。bootinfo 显式改用其他控制台、直接 FEL 调试和
 维护 U-Boot 均保留原有串口配置。
 
 ## FEL 和维护

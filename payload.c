@@ -3,18 +3,13 @@
 #include <zlib.h>
 #include "nand.h"
 #include "payload.h"
-#include "touch.h"
 #include "recovery/platform.h"
 
 #define SBI_BASE 0x00040000u
 #define SBI_SPAN 0x00100000u
-#define ENV_BASE 0x00140000u
-#define ENV_SPAN 0x00020000u
-#define ENV_SIZE 0x2000u
-#define ENV_ADDR 0x42400000UL
 #define PREFETCH_ADDR ((void *)0x42500000UL)
 #define PREFETCH_BYTES (768u * 1024)
-#define BOOT_BASE 0x00160000u
+#define BOOT_BASE 0x00140000u
 #define BOOT_SPAN 0x00a00000u
 #define KERNEL_OFFSET 0x00100000u
 #define FIT_ADDR 0x41000000UL
@@ -22,34 +17,38 @@
 #define INFLATE_ARENA_SIZE 0x10000u
 #define DTB_CAPACITY 0x00100000u
 #define OVERLAY_ADDR 0x42200000UL
+#define PLATFORM "srgncity"
 #define KERNEL_LIMIT (FIT_ADDR - FALCON_KERNEL_ADDR)
 
 extern const unsigned char falcon_handoff[], falcon_handoff_end[];
 
 struct board_identity {
-    const char *revision, *screen;
-    char *interfaces, *extensions, *extra_cmdline;
+    const char *model;
+    const char *extra_cmdline, *bootinfo;
 };
 static struct board_identity board;
+unsigned falcon_verbose = 1;
 static unsigned prefetched;
 
-const char *falcon_board_revision(void)
+const char *falcon_model(void)
 {
-    return board.revision;
+    return board.model;
 }
 
-int falcon_read_identity(bool *boot_display)
+int falcon_read_identity(const char *bootinfo)
 {
-    char *env = (char *)ENV_ADDR;
-    int rc = falcon_nand_read(ENV_BASE, ENV_SPAN, 0, env, ENV_SIZE);
-    if (rc)
-        return rc;
-    board = (struct board_identity){ .revision = "n0.5", .screen = "boe_035" };
+    /* The split strings must survive FIT decompression until the DT is built. */
+    char *fields = (char *)(INFLATE_ARENA + INFLATE_ARENA_SIZE);
     unsigned used = 0;
-    while (used < ENV_SIZE && env[used] && (unsigned char)env[used] != 0xff)
+    while (used < SRGN_BOOTINFO_SIZE && bootinfo[used])
         ++used;
-    env[used] = 0;
-    for (char *line = env; *line;) {
+    if (used == SRGN_BOOTINFO_SIZE)
+        return -40;
+    board = (struct board_identity){ .model = "ArkEPassNext",
+                                     .bootinfo = bootinfo };
+    falcon_verbose = 1;
+    memcpy(fields, bootinfo, used + 1);
+    for (char *line = fields; *line;) {
         char *end = strchr(line, '\n');
         if (end)
             *end++ = 0;
@@ -66,20 +65,17 @@ int falcon_read_identity(bool *boot_display)
             value[--len] = 0;
         if (!len)
             continue;
-        if (!strcmp(key, "device_rev"))
-            board.revision = value;
-        else if (!strcmp(key, "screen"))
-            board.screen = value;
-        else if (!strcmp(key, "interface"))
-            board.interfaces = value;
-        else if (!strcmp(key, "ext"))
-            board.extensions = value;
-        else if (!strcmp(key, "extracmd"))
+        if (!strcmp(key, "platform")) {
+            if (strcmp(value, PLATFORM))
+                return -40;
+        } else if (!strcmp(key, "model")) {
+            if (len <= 48)
+                board.model = value;
+        } else if (!strcmp(key, "extracmd"))
             board.extra_cmdline = value;
+        else if (!strcmp(key, "verbose") && len == 1 && *value >= '0' && *value <= '2')
+            falcon_verbose = *value - '0';
     }
-    if (strcmp(board.revision, "n0.5"))
-        return -40;
-    *boot_display = !strcmp(board.screen, "boe_035");
     return 0;
 }
 
@@ -246,75 +242,30 @@ static int load_kernel(void)
 	return 0;
 }
 
-static int dt_image_node(const char *prefix, const char *name)
+static int prepare_board_tree(bool boot_display)
 {
-	char image[128];
-	size_t len = strlen(prefix), n = strlen(name);
-	if (!n || len + n >= sizeof(image))
-		return -FDT_ERR_BADVALUE;
-	memcpy(image, prefix, len);
-	memcpy(image + len, name, n + 1);
-	int images = fdt_path_offset((void *)FIT_ADDR, "/images");
-	return images < 0 ? images : fdt_subnode_offset((void *)FIT_ADDR, images, image);
-}
-
-static int install_tree(int node, bool overlay)
-{
-	if (node < 0)
-		return node;
-	if (!string_is(node, "type", "flat_dt") || !string_is(node, "compression", "none"))
-		return -FDT_ERR_BADVALUE;
+	void *fit = (void *)FIT_ADDR;
+	int node = fdt_path_offset(fit, "/images/fdt-" PLATFORM);
+	if (node < 0 || !string_is(node, "type", "flat_dt") ||
+	    !string_is(node, "compression", "none"))
+		return -41;
 	int len;
 	const void *data = checked_image(node, &len);
 	if (!data || (unsigned)len > DTB_CAPACITY)
-		return -FDT_ERR_BADSTRUCTURE;
-	/* FIT inline property data has only four-byte alignment; libfdt needs eight. */
-	void *aligned = (void *)OVERLAY_ADDR;
-	memcpy(aligned, data, len);
-	if (fdt_check_full(aligned, len))
-		return -FDT_ERR_BADSTRUCTURE;
-	return overlay ? fdt_overlay_apply((void *)FALCON_DTB_ADDR, aligned) :
-		fdt_open_into(aligned, (void *)FALCON_DTB_ADDR, DTB_CAPACITY);
-}
-
-static int apply_list(const char *prefix, char *list)
-{
-	while (list && *list) {
-		while (*list == ' ' || *list == '\t')
-			++list;
-		if (!*list)
-			break;
-		char *word = list;
-		while (*list && *list != ' ' && *list != '\t')
-			++list;
-		char delimiter = *list;
-		*list = 0;
-		int rc = install_tree(dt_image_node(prefix, word), true);
-		*list = delimiter;
-		if (rc)
-			return rc;
-	}
-	return 0;
-}
-
-static int prepare_board_tree(bool include_screen, bool boot_display)
-{
-	int rc = install_tree(dt_image_node("fdt-base-", board.revision), false);
-	if (rc)
 		return -41;
-	if (include_screen) {
-		rc = install_tree(dt_image_node("fdt-screen-", board.screen), true);
-		if (rc)
-			return -42;
-	}
-	if (apply_list("fdt-iface-", board.interfaces) ||
-	    apply_list("fdt-ext-", board.extensions))
-		return -43;
 
+	/* FIT inline properties may only be four-byte aligned. */
+	void *aligned = (void *)OVERLAY_ADDR;
 	void *dtb = (void *)FALCON_DTB_ADDR;
+	memcpy(aligned, data, len);
+	if (fdt_check_full(aligned, len) || fdt_open_into(aligned, dtb, DTB_CAPACITY))
+		return -41;
+	const char *platform = fdt_getprop(dtb, 0, "srgn,platform", &len);
+	if (!platform || len != sizeof(PLATFORM) || memcmp(platform, PLATFORM, sizeof(PLATFORM)))
+		return -41;
 	if (boot_display) {
-		memcpy((void *)OVERLAY_ADDR, falcon_handoff, falcon_handoff_end - falcon_handoff);
-		if (fdt_overlay_apply(dtb, (void *)OVERLAY_ADDR))
+		memcpy(aligned, falcon_handoff, falcon_handoff_end - falcon_handoff);
+		if (fdt_overlay_apply(dtb, aligned))
 			return -44;
 	}
 	return 0;
@@ -325,20 +276,22 @@ static int load_dtb(bool *boot_display)
 	int rc = read_fit(BOOT_BASE, BOOT_SPAN, 0, KERNEL_OFFSET);
 	if (rc)
 		return -30 + rc;
-	rc = prepare_board_tree(true, *boot_display);
-	if (rc == -42 || rc == -44) {
-		if (*boot_display)
-			epass_panel_stop();
+	rc = prepare_board_tree(*boot_display);
+	if (rc == -44) {
+		epass_panel_stop();
 		*boot_display = false;
-		falcon_payload_mark(rc == -42 ? "screen-overlay-skipped" : "linux-panel-init");
-		/* A failed libfdt overlay can invalidate both blobs. Re-open the
-		 * original base before letting Linux reclaim the framebuffer. */
-		rc = prepare_board_tree(rc == -44, false);
+		falcon_payload_mark("linux-panel-init");
+		/* A failed libfdt overlay can invalidate both blobs. */
+		rc = prepare_board_tree(false);
 	}
 	if (rc)
 		return rc;
 	void *dtb = (void *)FALCON_DTB_ADDR;
+	if (fdt_setprop_string(dtb, 0, "model", board.model))
+		return -45;
 	int chosen = fdt_path_offset(dtb, "/chosen");
+	if (*board.bootinfo && fdt_setprop_string(dtb, chosen, "srgn,bootinfo", board.bootinfo))
+		return -45;
 	int len;
 	const char *args = fdt_getprop(dtb, chosen, "bootargs", &len);
 	if (!args || len < 2 || args[len - 1])
@@ -362,7 +315,6 @@ static int load_dtb(bool *boot_display)
 		return -46;
 	memset((char *)dtb + final_size, 0, 65536);
 	fdt_set_totalsize(dtb, final_size + 65536);
-	falcon_touch_check((void *)FIT_ADDR);
 	return 0;
 }
 
@@ -411,7 +363,7 @@ void *falcon_fast_console_tree(void)
         while (*p && *p != ' ' && *p != '\t')
             ++p;
         if (p - begin >= 8 && !memcmp(begin, "console=", 8)) {
-            /* Explicit bootenv console overrides belong to the maintainer. */
+            /* Explicit bootinfo console overrides belong to the maintainer. */
             if (rate || p - begin != sizeof(console) - 1 ||
                 memcmp(begin, console, sizeof(console) - 1))
                 return NULL;

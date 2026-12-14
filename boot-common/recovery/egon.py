@@ -14,6 +14,11 @@ def pack_spl(program: bytes, layout=None) -> bytes:
         start = 0x20000
         append = layout["__logo_append"] - start
         limit = layout["__stack_bottom"] - start
+        slot = 0x80 - header_size
+        if (layout["srgn_bootinfo"] != start + 0x80 or
+                program[slot - 8:slot] != struct.pack("<4sI", b"BI01", 768) or
+                program[slot:slot + 768] != bytes(768)):
+            raise ValueError("invalid BMC bootinfo slot in the first eGON page")
         if (layout["_start"] != start + header_size or
                 start + header_size + len(program) > layout["__bss_start"] or
                 not layout["__bss_start"] <= layout["__bss_end"] <= start + append or

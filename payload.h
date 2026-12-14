@@ -6,8 +6,11 @@
 #define FALCON_KERNEL_ADDR 0x40200000UL
 #define FALCON_DTB_ADDR 0x42000000UL
 
-int falcon_read_identity(bool *boot_display);
-const char *falcon_board_revision(void);
+#define SRGN_BOOTINFO_SIZE 768
+extern const char srgn_bootinfo[SRGN_BOOTINFO_SIZE];
+extern unsigned falcon_verbose;
+int falcon_read_identity(const char *bootinfo);
+const char *falcon_model(void);
 struct falcon_boot_info {
     unsigned dt_fit_bytes, sbi_fit_bytes, kernel_fit_bytes;
     bool display_active;

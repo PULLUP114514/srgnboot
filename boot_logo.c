@@ -4,6 +4,10 @@
 #include "boot_logo.h"
 #include "payload.h"
 #include "epass_chip.h"
+#include "epass_font5x7.h"
+#define BOOT_LOG_MOVE memmove
+#define BOOT_LOG_FILL memset
+#include "boot-console.h"
 
 static uint32_t word(const uint8_t *p)
 {
@@ -37,44 +41,25 @@ enum logo_source boot_logo_unpack(const uint8_t *egon, unsigned expected_offset,
     return gzip_len ? LOGO_BAD : LOGO_EMPTY;
 }
 
-static const uint8_t glyphs['z' - '!' + 1][5] = {
-    ['!'-'!']={0,0,95,0,0}, ['('-'!']={0,28,34,65,0},
-    [')'-'!']={0,65,34,28,0}, ['-'-'!']={8,8,8,8,8},
-    ['.'-'!']={0,96,96,0,0}, [':'-'!']={0,54,54,0,0},
-    ['0'-'!']={62,81,73,69,62}, ['1'-'!']={0,66,127,64,0},
-    ['2'-'!']={98,81,73,73,70}, ['3'-'!']={34,65,73,73,54},
-    ['4'-'!']={24,20,18,127,16}, ['5'-'!']={39,69,69,69,57},
-    ['6'-'!']={62,73,73,73,50}, ['7'-'!']={1,113,9,5,3},
-    ['8'-'!']={54,73,73,73,54}, ['9'-'!']={38,73,73,73,62},
-    ['A'-'!']={126,9,9,9,126}, ['B'-'!']={127,73,73,73,54},
-    ['C'-'!']={62,65,65,65,34}, ['D'-'!']={127,65,65,34,28},
-    ['E'-'!']={127,73,73,65,65}, ['F'-'!']={127,9,9,1,1},
-    ['G'-'!']={62,65,73,73,122}, ['H'-'!']={127,8,8,8,127},
-    ['I'-'!']={0,65,127,65,0}, ['J'-'!']={32,64,65,63,1}, ['K'-'!']={127,8,20,34,65},
-    ['L'-'!']={127,64,64,64,64}, ['M'-'!']={127,2,12,2,127},
-    ['N'-'!']={127,4,8,16,127}, ['O'-'!']={62,65,65,65,62},
-    ['P'-'!']={127,9,9,9,6}, ['R'-'!']={127,9,25,41,70},
-    ['S'-'!']={38,73,73,73,50}, ['T'-'!']={1,1,127,1,1},
-    ['U'-'!']={63,64,64,64,63}, ['V'-'!']={31,32,64,32,31},
-    ['W'-'!']={63,64,56,64,63}, ['X'-'!']={99,20,8,20,99},
-    ['Y'-'!']={3,4,120,4,3},
-    ['a'-'!']={32,84,84,84,120}, ['b'-'!']={127,72,68,68,56},
-    ['c'-'!']={56,68,68,68,40}, ['d'-'!']={56,68,68,72,127},
-    ['e'-'!']={56,84,84,84,24}, ['f'-'!']={8,126,9,1,2},
-    ['g'-'!']={12,82,82,82,62}, ['h'-'!']={127,8,4,4,120},
-    ['i'-'!']={0,68,125,64,0}, ['k'-'!']={127,16,40,68,0},
-    ['l'-'!']={0,65,127,64,0}, ['m'-'!']={124,4,24,4,120},
-    ['n'-'!']={124,8,4,4,120}, ['o'-'!']={56,68,68,68,56},
-    ['p'-'!']={124,20,20,20,8}, ['r'-'!']={124,8,4,4,8},
-    ['s'-'!']={72,84,84,84,36}, ['t'-'!']={4,63,68,64,32},
-    ['u'-'!']={60,64,64,32,124}, ['v'-'!']={28,32,64,32,28},
-    ['w'-'!']={60,64,48,64,60}, ['x'-'!']={68,40,16,40,68}, ['y'-'!']={12,80,80,80,60},
-};
+#define glyphs epass_font5x7
 
 #define MARGIN 24u
 #define CHAR_WIDTH 6u
-#define LINE_HEIGHT 22u
-#define STATUS_Y 224u
+#define LINE_HEIGHT BOOT_LOG_HEIGHT
+#define TOUCH_Y (BOOT_LOG_TOP + 4 * LINE_HEIGHT)
+#define PARAM_Y (TOUCH_Y + LINE_HEIGHT)
+static unsigned fit_y;
+static bool centered_logo;
+
+_Static_assert(BOOT_LOG_TOP + BOOT_LOG_ROWS * LINE_HEIGHT == BOOT_FOOTER_Y,
+               "scroll window must end at the footer");
+
+static unsigned static_body_y(unsigned y, unsigned height)
+{
+    if (centered_logo && y < LOGO_Y + LOGO_HEIGHT && y + height > LOGO_Y)
+        return LOGO_Y + LOGO_HEIGHT;
+    return y;
+}
 
 /* Each later stage reveals its own strokes by replacing its private black index. */
 static const uint32_t text_palette[BOOT_INKS] = {
@@ -193,11 +178,13 @@ static void right_text(uint8_t *pixels, unsigned y, unsigned scale,
 }
 
 struct boot_screen_colors boot_screen_draw(uint32_t *palette, enum logo_source source,
-                                          const char *revision, unsigned dram_mib,
+                                          const char *model, unsigned dram_mib,
                                           const char *nand, const uint32_t sid[4])
 {
     uint8_t *pixels = (void *)(palette + LOGO_COLORS);
     struct boot_screen_colors colors = {{0, 1, 2, 3, 4, 5}};
+    centered_logo = source == LOGO_CUSTOM;
+    fit_y = PARAM_Y;
     if (source == LOGO_CUSTOM) {
         colors = reserve_text_colors(palette, pixels);
         /* The centered destination begins beyond the unpack buffer, so rows can
@@ -221,16 +208,20 @@ struct boot_screen_colors boot_screen_draw(uint32_t *palette, enum logo_source s
         memset(pixels, colors.index[BACKGROUND], PANEL_WIDTH * PANEL_HEIGHT);
     }
     uint8_t title = colors.index[TITLE], body = colors.index[TEXT];
+    if (!falcon_verbose) {
+        if (source != LOGO_CUSTOM)
+            text(pixels, (PANEL_WIDTH - 10 * CHAR_WIDTH * 4) / 2,
+                 PANEL_HEIGHT / 2 - 14, 4, title, "ePASS next");
+        return colors;
+    }
 
     unsigned x = text(pixels, MARGIN, 39, 5, title, "ePASS");
     text(pixels, x - 3 * CHAR_WIDTH, 24, 2, title, "next");
-    x = text(pixels, x, 59, 2, title, " (r");
-    x = text(pixels, x, 59, 2, title, revision + 1);
-    text(pixels, x, 59, 2, title, ")");
+    text(pixels, x + CHAR_WIDTH * 2, 59, strlen(model) > 30 ? 1 : 2, title, model);
     right_text(pixels, 24, 3, body, "RHODES");
     right_text(pixels, 49, 2, body, "megatrends");
-    right_text(pixels, 71, 2, body, "srgnboot v0.1");
-    right_text(pixels, 93, 2, body, "R.I.Eng.Dept 1097");
+    right_text(pixels, BOOT_LOG_TOP, 2, body, "srgnboot v0.1");
+    right_text(pixels, BOOT_LOG_TOP + LINE_HEIGHT, 2, body, "R.I.Eng.Dept 1097");
 
     x = text(pixels, MARGIN, 100, 2, body, "ddr: DDR2 ");
     x = decimal(pixels, x, 100, body, dram_mib);
@@ -246,9 +237,9 @@ struct boot_screen_colors boot_screen_draw(uint32_t *palette, enum logo_source s
     unsigned id = sid[0] & 0xffff;
     char id_text[] = " (0x0000)";
     memcpy(id_text + 4, serial + 4, 4);
-    x = text(pixels, MARGIN, 79, 2, body, "chip: ");
-    x = text(pixels, x, 79, 2, body, epass_chip_name(id));
-    text(pixels, x, 79, 2, body, id_text);
+    x = text(pixels, MARGIN, BOOT_LOG_TOP, 2, body, "chip: ");
+    x = text(pixels, x, BOOT_LOG_TOP, 2, body, epass_chip_name(id));
+    text(pixels, x, BOOT_LOG_TOP, 2, body, id_text);
     x = text(pixels, MARGIN, 144, 2, body, "SoC efuse: ");
     text(pixels, x, 144, 2, body, serial);
 
@@ -269,12 +260,77 @@ struct boot_screen_colors boot_screen_draw(uint32_t *palette, enum logo_source s
     return colors;
 }
 
+void boot_log_init(struct boot_screen_colors colors)
+{
+    struct boot_console *con = (void *)BOOT_LOG_ADDR;
+    con->row = (PARAM_Y - BOOT_LOG_TOP) / LINE_HEIGHT;
+    con->col = con->carriage_return = 0;
+    con->bg = colors.index[BACKGROUND];
+    con->fg = colors.index[TEXT];
+    memcpy(con->glyph, glyphs, sizeof(glyphs));
+}
+
+void boot_log_put(char ch)
+{
+    boot_console_put((void *)BOOT_LOG_ADDR, (void *)BOOT_LOG_PIXELS, ch);
+}
+
+void boot_screen_bootinfo(uint32_t *palette, struct boot_screen_colors colors, const char *info)
+{
+    uint8_t *pixels = (void *)(palette + LOGO_COLORS);
+    unsigned x = MARGIN, y = PARAM_Y;
+    for (; *info; ++info) {
+        if (*info == '\r')
+            continue;
+        if (*info == '\n' || x + 2 * CHAR_WIDTH > PANEL_WIDTH - MARGIN) {
+            x = MARGIN;
+            y = static_body_y(y + LINE_HEIGHT, 14);
+            if (y + 54 + 3 * LINE_HEIGHT > BOOT_FOOTER_Y)
+                break;
+            if (*info == '\n')
+                continue;
+        }
+        const char cell[] = {*info, 0};
+        x = text(pixels, x, y, 2, colors.index[TEXT], cell);
+    }
+    fit_y = static_body_y(y + (x == MARGIN ? 0 : LINE_HEIGHT), LINE_HEIGHT + 14);
+}
+
+static unsigned next_log_line(void)
+{
+    struct boot_console *con = (void *)BOOT_LOG_ADDR;
+    if (con->col)
+        boot_log_put('\n');
+    boot_log_put(' ');
+    unsigned y = BOOT_LOG_TOP + con->row * LINE_HEIGHT;
+    boot_log_put('\n');
+    return y;
+}
+
+void boot_screen_touch(uint32_t *palette, struct boot_screen_colors colors, const char *signature)
+{
+    uint8_t *pixels = (void *)(palette + LOGO_COLORS);
+    uint8_t body = colors.index[TEXT];
+    unsigned y = falcon_verbose == 2 ? next_log_line() : TOUCH_Y;
+    unsigned x = text(pixels, MARGIN, y, 2, body, "Touch: ");
+    if (!signature) {
+        text(pixels, x, y, 2, body, "unavailable");
+        return;
+    }
+    char chip_id[9];
+    memcpy(chip_id, signature, sizeof(chip_id) - 1);
+    chip_id[sizeof(chip_id) - 1] = '\0';
+    x = text(pixels, x, y, 2, body, chip_id);
+    x = text(pixels, x, y, 2, body, "  UID: ");
+    text(pixels, x, y, 2, body, signature + sizeof(chip_id) - 1);
+}
+
 void boot_screen_handoff(uint32_t *palette, struct boot_screen_colors colors,
                          const struct falcon_boot_info *info, uint32_t sbi_entry)
 {
     uint8_t *pixels = (void *)(palette + LOGO_COLORS);
     uint8_t body = colors.index[TEXT];
-    const unsigned y = 166;
+    unsigned y = falcon_verbose == 2 ? next_log_line() : fit_y;
     unsigned x = text(pixels, MARGIN, y, 2, body, "FIT: DT ");
     x = decimal(pixels, x, y, body, (info->dt_fit_bytes + 1023) / 1024);
     x = text(pixels, x, y, 2, body, " KiB  OpenSBI ");
@@ -286,8 +342,9 @@ void boot_screen_handoff(uint32_t *palette, struct boot_screen_colors colors,
     char address[] = "(0x00000000)";
     for (unsigned i = 0; i < 8; ++i)
         address[3 + i] = "0123456789ABCDEF"[(sbi_entry >> (28 - 4 * i)) & 15];
-    x = text(pixels, MARGIN, y + LINE_HEIGHT, 2, body, "Jump to OpenSBI ");
-    text(pixels, x, y + LINE_HEIGHT, 2, body, address);
+    y = falcon_verbose == 2 ? next_log_line() : y + LINE_HEIGHT;
+    x = text(pixels, MARGIN, y, 2, body, "Jump to OpenSBI ");
+    text(pixels, x, y, 2, body, address);
 
     for (unsigned row = 24; row < 38; ++row)
         memset(pixels + (BOOT_FOOTER_Y + row) * PANEL_WIDTH + MARGIN,
@@ -302,9 +359,10 @@ void boot_screen_status(uint32_t *palette, struct boot_screen_colors colors,
                         const char *message, const char *detail)
 {
     uint8_t *pixels = (void *)(palette + LOGO_COLORS);
-    memset(pixels + (STATUS_Y - 4) * PANEL_WIDTH, colors.index[BACKGROUND],
+    unsigned top = static_body_y(fit_y + 54, 2 * LINE_HEIGHT);
+    memset(pixels + top * PANEL_WIDTH, colors.index[BACKGROUND],
            PANEL_WIDTH * 2 * LINE_HEIGHT);
-    text(pixels, MARGIN, STATUS_Y, 2, colors.index[TEXT], message);
+    text(pixels, MARGIN, top + 4, 2, colors.index[TEXT], message);
     if (detail)
-        text(pixels, MARGIN, STATUS_Y + LINE_HEIGHT, 2, colors.index[TEXT], detail);
+        text(pixels, MARGIN, top + 4 + LINE_HEIGHT, 2, colors.index[TEXT], detail);
 }

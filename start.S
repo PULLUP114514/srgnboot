@@ -15,6 +15,14 @@ srgnboot_qc_linux_entry:
 #endif
     .option pop
 
+    /* BootROM enters at 0x60; the FEL and QC jump table stays at that address. */
+    .org 0x18
+    .ascii "BI01"
+    .word 768
+    .global srgn_bootinfo
+srgn_bootinfo:
+    .zero 768
+
 boot_entry:
     li t0, 0x20008
     lw t1, 0(t0)

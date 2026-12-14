@@ -8,6 +8,9 @@
 #include <zlib.h>
 #include "boot_logo.h"
 #include "payload.h"
+#define BOOT_LOG_MOVE memmove
+#define BOOT_LOG_FILL memset
+#include "boot-console.h"
 
 static unsigned read_file(const char *path, void *out, unsigned capacity)
 {
@@ -77,22 +80,26 @@ static void check_footer(uint32_t *palette, struct boot_screen_colors colors)
 static void check_bios(uint32_t *palette)
 {
     struct boot_screen_colors colors =
-        boot_screen_draw(palette, LOGO_EMPTY, "n0.5", 64, "MX35LF1GE4AB 128 MiB", sid);
+        boot_screen_draw(palette, LOGO_EMPTY, "ArkEPassNext R0.6", 64, "MX35LF1GE4AB 128 MiB", sid);
     const uint8_t (*pixels)[PANEL_WIDTH] = (const void *)(palette + LOGO_COLORS);
     assert(palette[0] == 0xff000000 && palette[1] == 0xffeeeeee && palette[2] == 0xffffe66b);
     assert(pixels[47][24] == 0 && pixels[54][24] == 2);
     assert(pixels[28][156] == 2 && pixels[24][588] == 1);
     assert(pixels[100][32] == 1 && pixels[126][24] == 1 && pixels[148][156] == 1);
-    assert(!pixels[166][24] && !pixels[188][32] && !pixels[512][232]);
+    assert(!pixels[166][24] && !pixels[188][24] && !pixels[210][32] && !pixels[512][232]);
+    boot_screen_touch(palette, colors, "006206200123456789abcdef10325476");
+    assert(pixels[166][24] == colors.index[TEXT]);
+    assert(memchr(&pixels[166][24 + 22 * 12], colors.index[TEXT],
+                  14 * PANEL_WIDTH - (24 + 22 * 12)));
     check_footer(palette, colors);
     const struct falcon_boot_info info = { .dt_fit_bytes = 4096, .sbi_fit_bytes = 262144,
                                            .kernel_fit_bytes = 3145728 };
     boot_screen_handoff(palette, colors, &info, FALCON_SBI_ADDR);
-    assert(pixels[166][24] && pixels[188][32]);
+    assert(pixels[188][24] && pixels[210][32]);
     assert(pixels[BOOT_FOOTER_Y + 49][24 + BOOT_SEGMENT_WIDTH - 1] == colors.index[TITLE]);
     boot_screen_status(palette, colors, "NO TouchPad!", "Please press key or touch to continue........");
-    assert(pixels[224][24] == 1 && pixels[246][24] == 1 && pixels[256][554] == 1);
-    assert(pixels[166][24] && pixels[188][32] && !pixels[268][24]);
+    assert(pixels[246][24] == 1 && pixels[268][24] == 1 && pixels[278][554] == 1);
+    assert(pixels[188][24] && pixels[210][32] && !pixels[290][24]);
 }
 
 static void check_custom(uint32_t *palette, bool full_palette)
@@ -104,7 +111,7 @@ static void check_custom(uint32_t *palette, bool full_palette)
                 ((uint8_t *)(palette + LOGO_COLORS))[y * LOGO_WIDTH + x] = x % LOGO_COLORS;
     }
     struct boot_screen_colors colors =
-        boot_screen_draw(palette, LOGO_CUSTOM, "n0.5", 64, "MX35LF1GE4AB 128 MiB", sid);
+        boot_screen_draw(palette, LOGO_CUSTOM, "ArkEPassNext R0.6", 64, "MX35LF1GE4AB 128 MiB", sid);
     assert(palette[pixels[47][24]] == 0xff000000);
     assert(palette[pixels[54][24]] == 0xffffe66b);
     assert(palette[pixels[24][588]] == 0xffeeeeee);
@@ -131,13 +138,85 @@ static void check_custom(uint32_t *palette, bool full_palette)
     check_footer(palette, colors);
     uint32_t center = palette[pixels[640][360]];
     boot_screen_status(palette, colors, "NO TouchPad!", "Please press key or touch to continue........");
-    assert(palette[pixels[224][24]] == 0xffeeeeee && palette[pixels[256][554]] == 0xffeeeeee);
+    assert(palette[pixels[246][24]] == 0xffeeeeee && palette[pixels[278][554]] == 0xffeeeeee);
     assert(palette[pixels[640][360]] == center);
+}
+
+static void check_verbosity(const char *bootinfo)
+{
+    uint32_t *palette = (void *)LOGO_PALETTE_ADDR;
+    uint8_t *pixels = (void *)BOOT_LOG_PIXELS;
+    struct boot_console *con = (void *)BOOT_LOG_ADDR;
+    assert(mmap(con, 0xe2000, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE |
+                MAP_FIXED_NOREPLACE, -1, 0) == con);
+    assert(mmap((void *)0x42a10000UL, 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS |
+                MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)0x42a10000UL);
+    assert(!falcon_read_identity("verbose=0") && !falcon_verbose);
+    struct boot_screen_colors colors = boot_screen_draw(palette, LOGO_EMPTY, "ArkEPassNext R0.6", 64, "", sid);
+    assert(!memchr(pixels, colors.index[TITLE], LOGO_Y * PANEL_WIDTH));
+    assert(memchr(pixels + LOGO_Y * PANEL_WIDTH, colors.index[TITLE], LOGO_HEIGHT * PANEL_WIDTH));
+    assert(!memchr(pixels + BOOT_FOOTER_OFFSET, colors.index[TITLE], BOOT_FOOTER_BYTES));
+
+    assert(!falcon_read_identity(bootinfo) && falcon_verbose == 1);
+    colors = boot_screen_draw(palette, LOGO_EMPTY, "ArkEPassNext R0.6", 64, "", sid);
+    boot_screen_bootinfo(palette, colors, bootinfo);
+    assert(memchr(pixels + BOOT_LOG_TOP * PANEL_WIDTH, colors.index[TEXT],
+                  (LOGO_Y - BOOT_LOG_TOP) * PANEL_WIDTH));
+
+    unsigned long top = crc32(0, pixels, BOOT_LOG_TOP * PANEL_WIDTH);
+    unsigned long footer = crc32(0, pixels + BOOT_FOOTER_OFFSET, BOOT_FOOTER_BYTES);
+    boot_log_init(colors);
+    assert(con->row == 5);
+    unsigned x = 24, y = 188;
+    for (const unsigned char *p = (const unsigned char *)bootinfo; *p; ++p) {
+        if (*p == '\r') continue;
+        if (*p == '\n' || x + 12 > PANEL_WIDTH - 24) {
+            x = 24;
+            y += 22;
+            if (*p == '\n') continue;
+        }
+        assert(y + 14 < BOOT_FOOTER_Y);
+        for (unsigned dy = 0; dy < 14; ++dy)
+            for (unsigned dx = 0; dx < 10; ++dx) {
+                bool ink = *p >= '!' && *p <= '~' && (con->glyph[*p - '!'][dx / 2] & (1u << (dy / 2)));
+                assert(pixels[(y + dy) * PANEL_WIDTH + x + dx] == (ink ? con->fg : con->bg));
+            }
+        x += 12;
+    }
+    assert(!falcon_read_identity("verbose=2") && falcon_verbose == 2);
+    unsigned long chip = crc32(0, pixels + BOOT_LOG_TOP * PANEL_WIDTH, BOOT_LOG_LINE);
+    unsigned long ddr = crc32(0, pixels + (BOOT_LOG_TOP + BOOT_LOG_HEIGHT) * PANEL_WIDTH, BOOT_LOG_LINE);
+    assert(chip != ddr);
+    for (const char *p = bootinfo; *p; ++p)
+        boot_log_put(*p);
+    boot_screen_touch(palette, colors, NULL);
+    const struct falcon_boot_info info = {.dt_fit_bytes = 1024};
+    boot_screen_handoff(palette, colors, &info, FALCON_SBI_ADDR);
+    footer = crc32(0, pixels + BOOT_FOOTER_OFFSET, BOOT_FOOTER_BYTES);
+    while (con->row < BOOT_LOG_ROWS)
+        boot_log_put('\n');
+    assert(crc32(0, pixels + BOOT_LOG_TOP * PANEL_WIDTH, BOOT_LOG_LINE) == chip);
+    boot_log_put('A');
+    assert(crc32(0, pixels + BOOT_LOG_TOP * PANEL_WIDTH, BOOT_LOG_LINE) == ddr);
+    assert(boot_console_valid(con) && con->row > 0);
+    for (unsigned c = '!'; c <= '~'; ++c)
+        assert(memcmp(con->glyph[c - '!'], (uint8_t[5]){0}, 5));
+    for (unsigned i = 0; i < BOOT_LOG_ROWS + 5; ++i) {
+        boot_log_put('A');
+        boot_log_put('\r');
+        boot_log_put('\n');
+    }
+    assert(con->row == BOOT_LOG_ROWS && !con->col);
+    boot_console_put(con, pixels, 'Z');
+    assert(con->row == BOOT_LOG_ROWS - 1 && con->col == 1);
+    assert(pixels[BOOT_FOOTER_OFFSET - BOOT_LOG_LINE + 24] == colors.index[TEXT]);
+    assert(crc32(0, pixels, BOOT_LOG_TOP * PANEL_WIDTH) == top);
+    assert(crc32(0, pixels + BOOT_FOOTER_OFFSET, BOOT_FOOTER_BYTES) == footer);
 }
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     const unsigned limit = 0x1e000;
     uint8_t *egon = calloc(1, limit);
     uint32_t *dest = malloc(LOGO_COLORS * 4 + PANEL_WIDTH * PANEL_HEIGHT);
@@ -191,5 +270,12 @@ int main(int argc, char **argv)
     assert(boot_logo_unpack(egon, base, limit, dest) == LOGO_BAD);
     check_bios(dest);
     puts("C8 eGON layout, 65536-byte asset, CRC, opaque CLUT and BIOS screen passed");
+    char bootinfo[SRGN_BOOTINFO_SIZE] = "platform=srgncity\nmodel=ArkEPassNext R0.6\nverbose=1\n";
+    if (argc == 3) {
+        unsigned len = read_file(argv[2], (uint8_t *)bootinfo, sizeof(bootinfo));
+        assert(len && !bootinfo[len - 1]);
+    }
+    check_verbosity(bootinfo);
+    puts("Logo-only, static bootinfo, ASCII glyphs, shared scrolling cursor and window bounds passed");
     return 0;
 }

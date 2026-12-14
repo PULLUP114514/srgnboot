@@ -33,6 +33,7 @@
 		/* Byte range followed by OpenSBI, Linux and visible C8 indices. */
 		srgn,boot-progress = <0 0 0 0 0>;
 		srgn,userspace-ink = <0>;
+		srgn,boot-console-v1 = <0>;
 	};
 };
 
