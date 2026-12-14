@@ -24,11 +24,13 @@
 
 static bool dram_wait(uintptr_t address, u32 mask, u32 expected)
 {
-#ifdef SRGNBOOT_QC_DDR
+#if defined(SRGNBOOT_QC_DDR) || defined(UOPBRIDGE_DDR_TIMEOUT)
 	u32 value;
 	if (readl_poll_timeout(address, value, (value & mask) == expected, 250000)) {
+#ifdef SRGNBOOT_QC_DDR
 		writel(address, 0x20048);
 		writel(value, 0x2004c);
+#endif
 		return false;
 	}
 #else

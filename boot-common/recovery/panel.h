@@ -1,4 +1,4 @@
-/* R0.5 BOE profile, from devicetree/linux/screen/boe_035.dts. */
+/* srgncity panel, from devicetree/linux/screen/boe_035.dtsi. */
 #pragma once
 #define RECOVERY_PCLK_KHZ 64000
 #define RECOVERY_WIDTH 720
