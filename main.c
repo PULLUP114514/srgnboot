@@ -4,6 +4,7 @@
 #include "nand.h"
 #include "payload.h"
 #include "maintenance.h"
+#include "flash.h"
 #include "boot_logo.h"
 #include "touch-io.h"
 #include "touch.h"
@@ -221,6 +222,12 @@ void falcon_dram_for_fel(void)
 #endif
 }
 
+static void read_sid(u32 sid[4])
+{
+    for (unsigned i = 0; i < 4; ++i)
+        sid[i] = readl(SID_CHIP_ID + i * sizeof(sid[0]));
+}
+
 static bool start_display(unsigned dram_mib)
 {
     const uintptr_t egon = 0x20000;
@@ -228,8 +235,7 @@ static bool start_display(unsigned dram_mib)
     enum logo_source source = boot_logo_unpack((const void *)egon, (uintptr_t)__logo_append - egon,
                                                (uintptr_t)__stack_bottom - egon, palette);
     u32 sid[4];
-    for (unsigned i = 0; i < sizeof(sid) / sizeof(sid[0]); ++i)
-        sid[i] = readl(SID_CHIP_ID + i * sizeof(sid[0]));
+    read_sid(sid);
     screen_colors = boot_screen_draw(palette, source, falcon_model(), dram_mib,
                                      falcon_nand_model(), sid);
     if (falcon_verbose == 1)
@@ -276,17 +282,27 @@ void falcon_main(u64 start, unsigned entry_mode)
         falcon_boot_sbi(FALCON_KERNEL_ADDR, FALCON_DTB_ADDR);
     }
 #endif
-    if (entry_mode == 1) {
-        cache_enable();
-        falcon_maintenance_fel();
-    }
+#ifdef SRGNBOOT_PACKED
+    if (!entry_mode)
+        dram_init();
+    cache_enable();
+    extern u8 __packed[], __late[], __late_end[], __late_bss[], __late_bss_end[];
+    unsigned bytes = *(const u32 *)__packed;
+    unsigned size = __late_end - __late;
+    if (bytes > (unsigned)(__logo_append - __packed - 4) ||
+        falcon_gunzip(__packed + 4, bytes, __late, size) != (int)size)
+        falcon_fail("unpack", -1);
+    memset(__late_bss, 0, __late_bss_end - __late_bss);
+    cache_publish();
+    if (entry_mode == 1)
+        falcon_fail("dfu", maintenance_run(true));
+#endif
 #ifdef SRGNBOOT_QC_DDR
     /* QC runs only via FEL; keep the normal NAND/display path out of its SRAM image. */
     falcon_fail("qc-entry", -1);
 #endif
     falcon_payload_mark("entry");
-    unsigned dram_mib = dram_init() >> 20;
-    cache_enable();
+    unsigned dram_mib = 64;
     falcon_payload_mark("ddr");
 
     /* SPI-NAND BROM stamps the media nibble, including for backup copies.
@@ -366,3 +382,47 @@ void falcon_main(u64 start, unsigned entry_mode)
     }
     falcon_boot_sbi(FALCON_KERNEL_ADDR, FALCON_DTB_ADDR);
 }
+
+#ifdef SRGNBOOT_PACKED
+void flash_screen(bool usb)
+{
+    u32 sid[4], *palette = (void *)LOGO_PALETTE_ADDR;
+    read_sid(sid);
+    const char *info = usb ? "platform=srgncity\nsource=FEL" : srgn_bootinfo;
+    if (falcon_read_identity(info)) {
+        info = "platform=srgncity";
+        falcon_read_identity(info);
+    }
+    flash_screen_draw(palette, usb, falcon_model(), falcon_nand_model() ?: "unavailable", sid, info);
+    cache_publish();
+    epass_panel_start_c8(LOGO_FB_ADDR, palette, NULL);
+}
+
+void flash_progress(const char *name, unsigned base, unsigned pos, unsigned received,
+                    unsigned durable, unsigned total, int result)
+{
+    flash_screen_update((void *)LOGO_FB_ADDR, name, base, pos, received, durable, total, result);
+    cache_publish();
+}
+
+void maintenance_finish(unsigned flags)
+{
+    cache_publish();
+    if (flags & 16) {
+        puts_uart("\002EPASS-DFU-NEXT\003");
+        mdelay(150);
+        ((void (*)(void))0x40110008UL)();
+    }
+    if (!(flags & 8)) {
+        writel(0x4d53544d, 0x0709011c);
+        writel(0x16aa0000, 0x020500b8UL);
+        writel(0x16aa0001, 0x020500a8UL);
+        halt();
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        puts_uart("\002EPASS-DFU-DONE\003");
+        mdelay(1200);
+    }
+    halt();
+}
+#endif

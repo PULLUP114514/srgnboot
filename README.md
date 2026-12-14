@@ -52,14 +52,14 @@ BOE 面板执行 Sleep Out 后规定的 120 ms 等待期间，首级会预读内
 镜像检查仍在跳转前执行。OpenSBI 在 M-mode 接管后直接进入 Linux。
 正常 Linux 分支在内核装载成功后将 D1s MBUS 端口 4（VE）的 QoS 设置为
 最高档 3。首级对 `0x03102250` 做读改写，仅置位 `[3:2]`，各端口的
-访问优先级和带宽限制沿用 DRAM 初始化值。进入维护 U-Boot 的路径独立。
+访问优先级和带宽限制沿用 DRAM 初始化值。进入维护模式 的路径独立。
 BMC 的静态 `verbose` 默认是 1。0 档只显示居中 Logo，无有效图时使用
 `ePASS next` 字标。1 档在 SoC efuse 后显示触控 Chip ID 和 UID，再列出
 BMC 的 `key=value`、FIT 大小和跳转地址。2 档从 chip 行（y=78）到
 进度条上方（y=1199）共用 51 行，触控标识读到后追加到首级日志，
 其后接续 OpenSBI 的平台与 HART 输出及内核 printk。
 顶部品牌和进度条保留，中间图随日志覆盖。
-正常启动只在 2 档且显示交接有效时打开 OpenSBI 启动打印，维护 U-Boot 使用自己的打印设置。
+正常启动只在 2 档且显示交接有效时打开 OpenSBI 启动打印，维护模式 使用自己的打印设置。
 正常启动读取到的触控标识通过 `/chosen/srgn,touch-signature` 交给 Linux。
 
 已启动的显示通过 `/chosen` 下的 `rhodesisland,epass-c8-framebuffer`
@@ -85,7 +85,7 @@ BootROM 通过 SPI0 把组合 eGON 一次读到 SRAM `0x20000`。Logo 是一个�
 硬件使用的 eGON 长度、校验分别位于 `+0x10`、`+0x0c`。srgnboot 自有字段
 自 `+0x30` 起依次为四字节标识 `SC8L`、Logo 偏移、组合长度上界和压缩数据
 的精确字节数。各整数字段均为小端 32 位。独立发行镜像的 Logo 长度为 0；
-发布时按实际 ELF 的 BSS 末端向上对齐到 1 KiB 得到 Logo 偏移。
+普通首级的 Logo 偏移固定为 56 KiB，SRAM 的 BSS 末端存放压缩长度及压缩代码。
 链接和打包阶段均检查最大资产不会进入 `0x3e000..0x40000` 的 8 KiB 栈。
 组合 eGON 的长度向上对齐到 1 KiB，末尾补零。
 
@@ -95,13 +95,13 @@ BMC 在 `+0x80` 开始的 768 字节区域填入 bootinfo。该区域位于固�
 
 UART 的 `logo-custom-c8`、`logo-bios-c8`、`logo-bad-bios-c8` 分别表示
 在文字画面中显示自定义图、仅显示文字，以及自定义图无效时仅显示文字。
-`stack high-water bytes` 给出本次正常启动或维护跳转前观察到的栈占用。
+`stack high-water bytes` 给出正常启动进入 OpenSBI 前观察到的栈占用。
 
 UART3 上电速率为 115200。正常 NAND 启动时，首级在 Linux 镜像就绪后
 通过 SPI0 查询本轮 BMC epoch，确认双方支持并确认切速后以 500000 输出
 `FALCON uart-500000`。传给 OpenSBI 和 Linux 的设备树同步设置 UART3
 速率，getty 沿用内核配置。bootinfo 显式改用其他控制台、直接 FEL 调试和
-维护 U-Boot 均保留原有串口配置。
+维护模式 均保留原有串口配置。
 
 ## FEL 和维护
 
@@ -118,7 +118,15 @@ UART3 继续输出 `FALCON backlight` 和 `FALCON opensbi`，时间单位是自�
 此时启动的 Linux 查询 BMC 状态会超时。测试结束后可在 Linux 执行
 `sync; reboot`，确认 FEL 重新枚举后向 BMC 发送 `boot` 恢复正常模式。
 
-USB 与无线 OTA 共用临时 `u-boot.itb`。USB 工具将发送到 SRAM 的首级副本
-标记为 `eGON.FEL`，DDR 初始化就绪后返回 ROM，随后将维护 FIT 送至
-`0x41000000`，并调用 SRAM 入口 `0x20064`。无线 OTA 由首级从 BMC 的 SPI0
-通道接收并校验该 FIT，然后进入维护用 U-Boot。具体命令见[刷写说明](../buildroot-next/FLASHING.md)。
+## 单镜像维护
+
+[链接脚本](packed.ld) 将 DDR 初始化、解压器和首级入口留在 SRAM。
+[打包器](boot-common/recovery/egon.py) 把其余代码和数据压缩到同一份 56 KiB
+eGON 首级内，DDR 就绪后展开到 `0x43000000`。BootROM 一次读入首级和
+最多 64 KiB 自定义 Logo，栈独占顶部 8 KiB。
+
+USB 工具将首级副本标记为 `eGON.FEL`，初始化 DDR 返回 ROM 后写入
+Mostima 信箱，再调用 `0x20064` 进入 [DFU](dfu.c)。无线维护从正常启动入口
+探测 SPI0 请求，收到请求后直接通告阶段 2，支持[批量传输](ota.c)。
+首次切换协议须先单独更新 BMC 并重启。两条路径共用[分区与回读逻辑](flash.c)，复用正常启动的页眉和硬件信息。维护时中央显示镜像进度，底部四段黄条按当前镜像接收比例填充。
+见[刷写说明](../buildroot-next/FLASHING.md)。

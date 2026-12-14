@@ -268,3 +268,72 @@ int falcon_nand_read(unsigned base, unsigned span, unsigned logical,
     }
     return size ? NAND_RANGE : 0;
 }
+
+#ifdef SRGNBOOT_PACKED
+int nand_unlock(void)
+{
+    const u8 cmd[] = {0x1f, 0xa0, 0};
+    u8 value;
+    if (transaction(cmd, sizeof(cmd), NULL, 0, false) || feature(0xa0, &value) || value)
+        return NAND_CONFIG;
+    return 0;
+}
+
+int nand_good(unsigned offset)
+{
+    bool bad;
+    if (offset >= BLOCK_COUNT * BLOCK_SIZE || offset % BLOCK_SIZE)
+        return NAND_RANGE;
+    int rc = block_is_bad(offset / BLOCK_SIZE, &bad);
+    return rc ? rc : !bad;
+}
+
+static int write_enable(void)
+{
+    const u8 cmd = 6;
+    u8 status;
+    if (transaction(&cmd, 1, NULL, 0, false) || feature(STATUS, &status) || !(status & BIT(1)))
+        return NAND_CONFIG;
+    return 0;
+}
+
+static int execute(u8 opcode, unsigned page, unsigned fail)
+{
+    const u8 cmd[] = {opcode, page >> 16, page >> 8, page};
+    u8 status;
+    int rc = transaction(cmd, sizeof(cmd), NULL, 0, false);
+    if (rc || (rc = wait_ready(&status)))
+        return rc;
+    return status & fail ? NAND_CONFIG : 0;
+}
+
+int nand_erase(unsigned offset)
+{
+    if (offset >= BLOCK_COUNT * BLOCK_SIZE || offset % BLOCK_SIZE)
+        return NAND_RANGE;
+    int rc = write_enable();
+    if (rc)
+        return rc;
+    checked_blocks[offset / BLOCK_SIZE / 32] &= ~BIT(offset / BLOCK_SIZE % 32);
+    bad_blocks[offset / BLOCK_SIZE / 32] &= ~BIT(offset / BLOCK_SIZE % 32);
+    return execute(0xd8, offset / PAGE_SIZE, BIT(2));
+}
+
+int nand_program(unsigned offset, const u8 *data)
+{
+    if (offset >= BLOCK_COUNT * BLOCK_SIZE || offset % PAGE_SIZE)
+        return NAND_RANGE;
+    int rc = write_enable();
+    if (rc)
+        return rc;
+    const u8 cmd[] = {2, 0, 0};
+    writel(tcr, TCR);
+    rc = burst(cmd, NULL, sizeof(cmd), false);
+    for (unsigned i = 0; !rc && i < PAGE_SIZE; i += 64)
+        rc = burst(data + i, NULL, 64, false);
+    writel(tcr | CS_HIGH, TCR);
+    if (rc)
+        return rc;
+    return execute(0x10, offset / PAGE_SIZE, BIT(3));
+}
+#endif

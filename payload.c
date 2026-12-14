@@ -13,8 +13,6 @@
 #define BOOT_SPAN 0x00a00000u
 #define KERNEL_OFFSET 0x00100000u
 #define FIT_ADDR 0x41000000UL
-#define INFLATE_ARENA 0x42a00000UL
-#define INFLATE_ARENA_SIZE 0x10000u
 #define DTB_CAPACITY 0x00100000u
 #define OVERLAY_ADDR 0x42200000UL
 #define PLATFORM "srgncity"
@@ -82,39 +80,6 @@ int falcon_read_identity(const char *bootinfo)
 __attribute__((weak)) void falcon_payload_mark(const char *name)
 {
 	(void)name;
-}
-
-static voidpf arena_alloc(voidpf opaque, uInt count, uInt size)
-{
-	unsigned *used = opaque;
-	unsigned aligned = (*used + 15) & ~15u;
-	if (!size || count > (INFLATE_ARENA_SIZE - aligned) / size)
-		return NULL;
-	*used = aligned + count * size;
-	return (void *)(INFLATE_ARENA + aligned);
-}
-
-static void arena_free(voidpf opaque, voidpf addr)
-{
-	(void)opaque;
-	(void)addr;
-}
-
-int falcon_gunzip(const void *src, unsigned length, void *dest, unsigned capacity)
-{
-	unsigned used = 0;
-	z_stream stream = {
-		.next_in = (Bytef *)src, .avail_in = length,
-		.next_out = dest, .avail_out = capacity,
-		.zalloc = arena_alloc, .zfree = arena_free, .opaque = &used
-	};
-	if (inflateInit2(&stream, 31) != Z_OK)
-		return -1;
-	int status = inflate(&stream, Z_FINISH);
-	inflateEnd(&stream);
-	if (status != Z_STREAM_END || stream.avail_in || !stream.total_out)
-		return -1;
-	return (int)stream.total_out;
 }
 
 /* Separate from FIT_ADDR: the DT and OpenSBI FITs still use that buffer first. */

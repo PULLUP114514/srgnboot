@@ -214,6 +214,32 @@ static void check_verbosity(const char *bootinfo)
     assert(crc32(0, pixels + BOOT_FOOTER_OFFSET, BOOT_FOOTER_BYTES) == footer);
 }
 
+static void check_maintenance(void)
+{
+    uint32_t *palette = (void *)LOGO_PALETTE_ADDR;
+    uint8_t *fb = (void *)LOGO_FB_ADDR;
+    const char *model = "ArkEPassNext";
+    const char *nand = "W25N01GV 128 MiB";
+    assert(!falcon_read_identity("verbose=1"));
+    boot_screen_draw(palette, LOGO_EMPTY, model, 64, nand, sid);
+    unsigned long header = crc32(0, fb, 166 * PANEL_WIDTH);
+    assert(!falcon_read_identity("verbose=0"));
+    for (unsigned usb = 0; usb < 2; ++usb) {
+        flash_screen_draw(palette, usb, model, nand, sid, "platform=srgncity\nsource=FEL");
+        assert(crc32(0, fb, 166 * PANEL_WIDTH) == header);
+        assert(palette[TITLE] == 0xffffe66b && palette[TEXT] == 0xffeeeeee);
+        unsigned long info = crc32(0, fb, 240 * PANEL_WIDTH);
+        flash_screen_update(fb, "rootfs", 0xb40000, 0xd3ffff, 2097152, 2097152, 4194304, 0);
+        uint8_t *bar = fb + BOOT_FOOTER_OFFSET + 48 * PANEL_WIDTH + 24;
+        assert(bar[BOOT_SEGMENT_PITCH] == TITLE && bar[2 * BOOT_SEGMENT_PITCH] == BACKGROUND);
+        unsigned end = 3 * BOOT_SEGMENT_PITCH + BOOT_SEGMENT_WIDTH - 1;
+        flash_screen_update(fb, "rootfs", 0xb40000, 0xf3ffff, 4194304, 4194304, 4194304, 0);
+        assert(bar[end] == BACKGROUND);
+        flash_screen_update(fb, "rootfs", 0xb40000, 0xf3ffff, 4194304, 4194304, 4194304, 1);
+        assert(bar[end] == TITLE && crc32(0, fb, 240 * PANEL_WIDTH) == info);
+    }
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2 || argc == 3);
@@ -276,6 +302,7 @@ int main(int argc, char **argv)
         assert(len && !bootinfo[len - 1]);
     }
     check_verbosity(bootinfo);
+    check_maintenance();
     puts("Logo-only, static bootinfo, ASCII glyphs, shared scrolling cursor and window bounds passed");
     return 0;
 }

@@ -38,3 +38,8 @@ void boot_screen_status(uint32_t *palette, struct boot_screen_colors colors,
                         const char *message, const char *detail);
 void boot_screen_handoff(uint32_t *palette, struct boot_screen_colors colors,
                          const struct falcon_boot_info *info, uint32_t sbi_entry);
+
+void flash_screen_draw(uint32_t *palette, int usb, const char *model, const char *nand,
+                       const uint32_t sid[4], const char *info);
+void flash_screen_update(uint8_t *pixels, const char *name, unsigned base, unsigned pos,
+                         unsigned received, unsigned durable, unsigned total, int result);

@@ -2,6 +2,7 @@
 """Package a D1s SRAM program with its BootROM eGON header."""
 
 import argparse
+import gzip
 import struct
 import subprocess
 from pathlib import Path
@@ -42,6 +43,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--payload", type=Path)
     parser.add_argument("--logo-elf", type=Path)
     parser.add_argument("--nm", default="nm")
     args = parser.parse_args()
@@ -50,4 +52,19 @@ if __name__ == "__main__":
         rows = subprocess.check_output([args.nm, "--defined-only", str(args.logo_elf)], text=True)
         symbols = {name: int(value, 16) for value, _, name in
                    (line.split(maxsplit=2) for line in rows.splitlines())}
-    args.output.write_bytes(pack_spl(args.program.read_bytes(), symbols))
+    image = bytearray(pack_spl(args.program.read_bytes(), symbols))
+    if args.payload:
+        data = args.payload.read_bytes()
+        if not data or len(data) != symbols["__late_end"] - symbols["__late"]:
+            raise ValueError("invalid DDR payload")
+        packed = gzip.compress(data, compresslevel=9, mtime=0)
+        start = symbols["__packed"] - 0x20000
+        end = start + 4 + len(packed)
+        if end > len(image):
+            raise ValueError(f"compressed srgnboot exceeds Logo boundary by {end - len(image)} bytes")
+        struct.pack_into("<I", image, start, len(packed))
+        image[start + 4:end] = packed
+        struct.pack_into("<I", image, 12, 0x5f0a6c39)
+        struct.pack_into("<I", image, 12, sum(struct.unpack(f"<{len(image)//4}I", image)) & 0xffffffff)
+        print(f"srgnboot SRAM used {end}, spare {len(image)-end}, Logo 65536")
+    args.output.write_bytes(image)

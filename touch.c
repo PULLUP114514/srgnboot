@@ -61,7 +61,8 @@ uint32_t touch_actual;
 
 int falcon_touch_check(uint8_t *image)
 {
-    static const uint8_t expected[32] = FR4_HASH;
+    /* BMC packaging checks the embedded touch digest before flashing. */
+    static const uint8_t expected[32] __attribute__((section(".rodata.touch_digest"))) = FR4_HASH;
     const char *error = "TOUCH IMAGE ERROR";
     uint8_t actual[32];
     falcon_touch_bus_init();

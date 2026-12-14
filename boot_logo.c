@@ -177,44 +177,18 @@ static void right_text(uint8_t *pixels, unsigned y, unsigned scale,
          y, scale, color, str);
 }
 
-struct boot_screen_colors boot_screen_draw(uint32_t *palette, enum logo_source source,
-                                          const char *model, unsigned dram_mib,
-                                          const char *nand, const uint32_t sid[4])
+static void clear_screen(uint32_t *palette)
 {
-    uint8_t *pixels = (void *)(palette + LOGO_COLORS);
-    struct boot_screen_colors colors = {{0, 1, 2, 3, 4, 5}};
-    centered_logo = source == LOGO_CUSTOM;
-    fit_y = PARAM_Y;
-    if (source == LOGO_CUSTOM) {
-        colors = reserve_text_colors(palette, pixels);
-        /* The centered destination begins beyond the unpack buffer, so rows can
-         * be copied in place before clearing the unused framebuffer. */
-        _Static_assert(LOGO_Y * PANEL_WIDTH + LOGO_X >= LOGO_WIDTH * LOGO_HEIGHT,
-                       "unpacked Logo must not overlap its centered destination");
-        for (unsigned y = 0; y < LOGO_HEIGHT; ++y) {
-            uint8_t *row = pixels + (LOGO_Y + y) * PANEL_WIDTH;
-            memcpy(row + LOGO_X, pixels + y * LOGO_WIDTH, LOGO_WIDTH);
-            memset(row, colors.index[BACKGROUND], LOGO_X);
-            memset(row + LOGO_X + LOGO_WIDTH, colors.index[BACKGROUND],
-                   PANEL_WIDTH - LOGO_X - LOGO_WIDTH);
-        }
-        memset(pixels, colors.index[BACKGROUND], LOGO_Y * PANEL_WIDTH);
-        memset(pixels + (LOGO_Y + LOGO_HEIGHT) * PANEL_WIDTH, colors.index[BACKGROUND],
-               (PANEL_HEIGHT - LOGO_Y - LOGO_HEIGHT) * PANEL_WIDTH);
-    } else {
-        for (unsigned i = 0; i < LOGO_COLORS; ++i)
-            palette[i] = text_palette[BACKGROUND];
-        memcpy(palette, text_palette, sizeof(text_palette));
-        memset(pixels, colors.index[BACKGROUND], PANEL_WIDTH * PANEL_HEIGHT);
-    }
-    uint8_t title = colors.index[TITLE], body = colors.index[TEXT];
-    if (!falcon_verbose) {
-        if (source != LOGO_CUSTOM)
-            text(pixels, (PANEL_WIDTH - 10 * CHAR_WIDTH * 4) / 2,
-                 PANEL_HEIGHT / 2 - 14, 4, title, "ePASS next");
-        return colors;
-    }
+    for (unsigned i = 0; i < LOGO_COLORS; ++i)
+        palette[i] = text_palette[BACKGROUND];
+    memcpy(palette, text_palette, sizeof(text_palette));
+    memset(palette + LOGO_COLORS, BACKGROUND, PANEL_WIDTH * PANEL_HEIGHT);
+}
 
+static void hardware_header(uint8_t *pixels, struct boot_screen_colors colors, const char *model,
+                            unsigned dram_mib, const char *nand, const uint32_t sid[4])
+{
+    uint8_t title = colors.index[TITLE], body = colors.index[TEXT];
     unsigned x = text(pixels, MARGIN, 39, 5, title, "ePASS");
     text(pixels, x - 3 * CHAR_WIDTH, 24, 2, title, "next");
     text(pixels, x + CHAR_WIDTH * 2, 59, strlen(model) > 30 ? 1 : 2, title, model);
@@ -242,6 +216,44 @@ struct boot_screen_colors boot_screen_draw(uint32_t *palette, enum logo_source s
     text(pixels, x, BOOT_LOG_TOP, 2, body, id_text);
     x = text(pixels, MARGIN, 144, 2, body, "SoC efuse: ");
     text(pixels, x, 144, 2, body, serial);
+}
+
+struct boot_screen_colors boot_screen_draw(uint32_t *palette, enum logo_source source,
+                                          const char *model, unsigned dram_mib,
+                                          const char *nand, const uint32_t sid[4])
+{
+    uint8_t *pixels = (void *)(palette + LOGO_COLORS);
+    struct boot_screen_colors colors = {{0, 1, 2, 3, 4, 5}};
+    centered_logo = source == LOGO_CUSTOM;
+    fit_y = PARAM_Y;
+    if (source == LOGO_CUSTOM) {
+        colors = reserve_text_colors(palette, pixels);
+        /* The centered destination begins beyond the unpack buffer, so rows can
+         * be copied in place before clearing the unused framebuffer. */
+        _Static_assert(LOGO_Y * PANEL_WIDTH + LOGO_X >= LOGO_WIDTH * LOGO_HEIGHT,
+                       "unpacked Logo must not overlap its centered destination");
+        for (unsigned y = 0; y < LOGO_HEIGHT; ++y) {
+            uint8_t *row = pixels + (LOGO_Y + y) * PANEL_WIDTH;
+            memcpy(row + LOGO_X, pixels + y * LOGO_WIDTH, LOGO_WIDTH);
+            memset(row, colors.index[BACKGROUND], LOGO_X);
+            memset(row + LOGO_X + LOGO_WIDTH, colors.index[BACKGROUND],
+                   PANEL_WIDTH - LOGO_X - LOGO_WIDTH);
+        }
+        memset(pixels, colors.index[BACKGROUND], LOGO_Y * PANEL_WIDTH);
+        memset(pixels + (LOGO_Y + LOGO_HEIGHT) * PANEL_WIDTH, colors.index[BACKGROUND],
+               (PANEL_HEIGHT - LOGO_Y - LOGO_HEIGHT) * PANEL_WIDTH);
+    } else {
+        clear_screen(palette);
+    }
+    uint8_t title = colors.index[TITLE], body = colors.index[TEXT];
+    if (!falcon_verbose) {
+        if (source != LOGO_CUSTOM)
+            text(pixels, (PANEL_WIDTH - 10 * CHAR_WIDTH * 4) / 2,
+                 PANEL_HEIGHT / 2 - 14, 4, title, "ePASS next");
+        return colors;
+    }
+
+    hardware_header(pixels, colors, model, dram_mib, nand, sid);
 
     memset(pixels + BOOT_FOOTER_OFFSET, colors.index[BACKGROUND], BOOT_FOOTER_BYTES);
     const char *names[] = {"srgnboot", "OpenSBI", "Linux", "userspace"};
@@ -365,4 +377,80 @@ void boot_screen_status(uint32_t *palette, struct boot_screen_colors colors,
     text(pixels, MARGIN, top + 4, 2, colors.index[TEXT], message);
     if (detail)
         text(pixels, MARGIN, top + 4 + LINE_HEIGHT, 2, colors.index[TEXT], detail);
+}
+
+enum { FLASH_TOP = 948, FLASH_ERROR = BOOT_INKS };
+
+void flash_screen_draw(uint32_t *palette, int usb, const char *model, const char *nand,
+                       const uint32_t sid[4], const char *info)
+{
+    uint8_t *pixels = (void *)(palette + LOGO_COLORS);
+    struct boot_screen_colors colors = {{BACKGROUND, TEXT, TITLE}};
+    clear_screen(palette);
+    palette[FLASH_ERROR] = 0xffff786a;
+    hardware_header(pixels, colors, model, 64, nand, sid);
+    centered_logo = false;
+    text(pixels, MARGIN, TOUCH_Y, 2, TITLE, usb ? "maintenance: USB DFU" : "maintenance: Wireless OTA");
+    boot_screen_bootinfo(palette, colors, info);
+    flash_screen_update(pixels, "Waiting for host", 0, 0, 0, 0, 0, 0);
+}
+
+void flash_screen_update(uint8_t *pixels, const char *name, unsigned base, unsigned pos,
+                         unsigned received, unsigned durable, unsigned total, int result)
+{
+    memset(pixels + FLASH_TOP * PANEL_WIDTH, BACKGROUND, (PANEL_HEIGHT - FLASH_TOP) * PANEL_WIDTH);
+    uint8_t ink = result < 0 ? FLASH_ERROR : TITLE;
+    unsigned percent = total ? (uint64_t)received * 100 / total : 0;
+    if (!result && percent == 100)
+        percent = 99;
+    memset(pixels + 540 * PANEL_WIDTH, BACKGROUND, 180 * PANEL_WIDTH);
+    if (total) {
+        char value[5] = "   %";
+        unsigned start = 3, number = percent;
+        do {
+            value[--start] = '0' + number % 10;
+            number /= 10;
+        } while (number);
+        unsigned width = ((4 - start) * CHAR_WIDTH - 1) * 14;
+        text(pixels, (PANEL_WIDTH - width) / 2, 550, 14, ink, value + start);
+        unsigned label = (strlen(name) * CHAR_WIDTH - 1) * 4;
+        text(pixels, (PANEL_WIDTH - label) / 2, 686, 4, TEXT, name);
+        text(pixels, MARGIN, FLASH_TOP, 3, ink, "Image details");
+        text(pixels, MARGIN, FLASH_TOP + 58, 2, TEXT, "Received");
+        unsigned x = decimal(pixels, 192, FLASH_TOP + 58, TEXT, received);
+        x = text(pixels, x, FLASH_TOP + 58, 2, TEXT, " / ");
+        x = decimal(pixels, x, FLASH_TOP + 58, TEXT, total);
+        text(pixels, x, FLASH_TOP + 58, 2, TEXT, " bytes");
+        text(pixels, MARGIN, FLASH_TOP + 80, 2, TEXT, "Written");
+        x = decimal(pixels, 192, FLASH_TOP + 80, TEXT, durable);
+        text(pixels, x, FLASH_TOP + 80, 2, TEXT, " bytes");
+        for (unsigned i = 0; i < 2; ++i) {
+            char hex[] = "0x00000000";
+            unsigned value = i ? pos : base;
+            for (unsigned j = 0; j < 8; ++j)
+                hex[9-j] = "0123456789ABCDEF"[(value >> (4*j)) & 15];
+            unsigned y = FLASH_TOP + 124 + i * LINE_HEIGHT;
+            text(pixels, MARGIN, y, 2, TEXT, i ? "Last byte" : "Start");
+            text(pixels, 192, y, 2, TEXT, !base || (i && !durable) ? "--" : hex);
+        }
+    } else {
+        unsigned label = (strlen(name) * CHAR_WIDTH - 1) * 4;
+        text(pixels, (PANEL_WIDTH - label) / 2, 626, 4, ink, name);
+    }
+    const char *state = result < 0 ? "Failed" : result > 0 ? "Verified" :
+                        !total ? "Waiting" : received == total ? "Finalizing" : "Receiving";
+    text(pixels, MARGIN, BOOT_FOOTER_Y + 4, 2, ink, state);
+    text(pixels, MARGIN, BOOT_FOOTER_Y + 24, 2, TEXT,
+         result < 0 ? "Restart the update" : "Keep power connected");
+    if (total)
+        right_text(pixels, BOOT_FOOTER_Y + 4, 2, ink, name);
+    unsigned fill = 4 * BOOT_SEGMENT_WIDTH * percent / 100;
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned left = MARGIN + BOOT_SEGMENT_PITCH * i;
+        unsigned width = fill < BOOT_SEGMENT_WIDTH ? fill : BOOT_SEGMENT_WIDTH;
+        for (unsigned row = 48; row < 54; ++row)
+            memset(pixels + (BOOT_FOOTER_Y + row) * PANEL_WIDTH + left, ink, width);
+        memset(pixels + (BOOT_FOOTER_Y + 55) * PANEL_WIDTH + left, TEXT, BOOT_SEGMENT_WIDTH);
+        fill -= width;
+    }
 }
