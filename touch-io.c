@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "touch-io.h"
 #include "recovery/platform.h"
+#include <string.h>
 
 #define PG_CFG1 0x02000124UL
 #define PG_DATA 0x02000130UL
@@ -90,6 +91,28 @@ static bool read_register(u8 reg, u8 *record, unsigned size)
 bool falcon_touch_read_record(u8 record[TOUCH_VERSION_SIZE])
 {
     return read_register(0x90, record, TOUCH_VERSION_SIZE);
+}
+
+bool falcon_touch_read_signature(char text[TOUCH_SIGNATURE_HEX_SIZE])
+{
+    u8 signature[16];
+    if (!read_register(0xa0, signature, sizeof(signature)))
+        return false;
+
+    u32 chip_id;
+    memcpy(&chip_id, signature, sizeof(chip_id));
+    if (!chip_id || chip_id == UINT32_MAX)
+        return false;
+
+    static const char hex[] = "0123456789abcdef";
+    for (unsigned i = 0; i < sizeof(signature); ++i) {
+        /* Display each little-endian register as a hexadecimal word. */
+        u8 byte = signature[i ^ 3];
+        text[2 * i] = hex[byte >> 4];
+        text[2 * i + 1] = hex[byte & 15];
+    }
+    text[2 * sizeof(signature)] = '\0';
+    return true;
 }
 
 #ifdef SRGNBOOT_QC_DDR

@@ -14,6 +14,16 @@ static u64 ticks;
 #include "touch-io.c"
 
 static const u8 reply[] = "TKV1\xf8\x27\x35\x01" "FR4";
+static const u8 signature_reply[] = {
+    0x20, 0x06, 0x62, 0x00, 0x67, 0x45, 0x23, 0x01,
+    0xef, 0xcd, 0xab, 0x89, 0x76, 0x54, 0x32, 0x10
+};
+static const u8 unavailable_reply[sizeof(signature_reply)] = {
+    0xff, 0xff, 0xff, 0xff
+};
+static const u8 *response = reply;
+static unsigned response_size = TOUCH_VERSION_SIZE;
+static u8 reg = 0x90;
 static u32 cfg, latch;
 static unsigned starts, stops, edge;
 static bool slave_low, stuck_clock;
@@ -46,7 +56,7 @@ static void rising_edge(void)
             assert(released(SDA));
             slave_low = true;
         } else {
-            const u8 command[] = {0x54, 0x90};
+            const u8 command[] = {0x54, reg};
             assert(released(SDA) == !!(command[byte] & (0x80 >> bit_in_byte)));
         }
     } else if (starts == 2 && byte == 0) {
@@ -56,12 +66,12 @@ static void rising_edge(void)
         } else {
             assert(released(SDA) == !!(0x55 & (0x80 >> bit_in_byte)));
         }
-    } else if (starts == 2 && byte <= TOUCH_VERSION_SIZE) {
+    } else if (starts == 2 && byte <= response_size) {
         if (bit_in_byte == 8)
-            assert(released(SDA) == (byte == TOUCH_VERSION_SIZE));
+            assert(released(SDA) == (byte == response_size));
         else {
             assert(released(SDA));
-            slave_low = !(reply[byte - 1] & (0x80 >> bit_in_byte));
+            slave_low = !(response[byte - 1] & (0x80 >> bit_in_byte));
         }
     }
 }
@@ -87,7 +97,7 @@ static void sim_modify(uintptr_t addr, u32 clear, u32 set)
             ++starts;
             edge = 0;
         } else if (!prev_data && released(SDA) && starts) {
-            assert(starts == 2 && edge == 9 * (1 + TOUCH_VERSION_SIZE) + 1);
+            assert(starts == 2 && edge == 9 * (1 + response_size) + 1);
             ++stops;
         }
     }
@@ -108,9 +118,21 @@ int main(void)
     starts = stops = edge = 0;
     assert(falcon_touch_read_record(data) && !memcmp(data, reply, sizeof(data)));
     assert(starts == 2 && stops == 1);
+    char signature[TOUCH_SIGNATURE_HEX_SIZE];
+    reg = 0xa0;
+    response = signature_reply;
+    response_size = sizeof(signature_reply);
+    starts = stops = edge = 0;
+    assert(falcon_touch_read_signature(signature));
+    assert(!strcmp(signature, "006206200123456789abcdef10325476"));
+    assert(starts == 2 && stops == 1);
+    response = unavailable_reply;
+    starts = stops = edge = 0;
+    assert(!falcon_touch_read_signature(signature));
+    assert(starts == 2 && stops == 1);
     u64 begin = ticks;
     stuck_clock = true;
-    assert(!falcon_touch_read_record(data));
+    assert(!falcon_touch_read_signature(signature));
     assert(ticks - begin >= 2 * 2000 * 24 && ticks - begin < 2 * 2100 * 24);
     assert(released(SDA) && released(SCL));
     puts("Falcon CH32 I2C address, repeated START, ACK/NACK, clock timeout and open-drain latch passed");

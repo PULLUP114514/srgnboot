@@ -10,6 +10,7 @@ SIZE = $(CROSS_COMPILE)size
 PYTHON ?= python3
 DTC ?= $(HOST_DIR)/bin/dtc
 HOSTCC ?= cc
+TOUCH_IMAGE ?= $(IMAGES_DIR)/ch32-touch.bin
 
 RECOVERY = $(BOOT_COMMON)/recovery
 ZLIB_DIR ?= $(patsubst %/inflate.c,%,$(firstword $(sort $(wildcard $(BUILD_DIR)/libzlib-*/inflate.c))))
@@ -39,8 +40,11 @@ $(OUT_DIR):
 $(OUT_DIR)/handoff.dtbo: handoff.dts | $(OUT_DIR)
 	$(DTC) -q -@ -I dts -O dtb -o $@ $<
 
-$(OUT_DIR)/srgnboot.elf: $(SOURCES) $(HEADERS) $(OUT_DIR)/handoff.dtbo $(RECOVERY)/link.ld Makefile
-	$(CC) $(CFLAGS) $(BOOT_CPPFLAGS) $(EXTRA_CPPFLAGS) -Wa,-I,$(OUT_DIR) $(LDFLAGS) \
+$(OUT_DIR)/touch-meta.h: $(TOUCH_IMAGE) touch-meta.py | $(OUT_DIR)
+	$(PYTHON) touch-meta.py $< $@
+
+$(OUT_DIR)/srgnboot.elf: $(OUT_DIR)/touch-meta.h $(SOURCES) $(HEADERS) $(OUT_DIR)/handoff.dtbo $(RECOVERY)/link.ld Makefile
+	$(CC) $(CFLAGS) -I$(OUT_DIR) $(BOOT_CPPFLAGS) $(EXTRA_CPPFLAGS) -Wa,-I,$(OUT_DIR) $(LDFLAGS) \
 		-Wl,--defsym=__logo_max=65536,-T,$(RECOVERY)/link.ld,-Map,$(OUT_DIR)/srgnboot.map -o $@ $(SOURCES)
 	$(SIZE) $@
 
@@ -57,12 +61,12 @@ test: $(OUT_DIR)/srgnboot.bin
 	$(HOSTCC) $(TEST_CFLAGS) -Wa,-I,$(OUT_DIR) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-payload \
 		tests/test_payload.c payload.c payload-data.S -lfdt -lz
 	$(OUT_DIR)/test-payload $(IMAGES_DIR)
-	$(HOSTCC) $(TEST_CFLAGS) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-touch tests/test_touch.c touch.c sha256.c -lfdt
-	$(OUT_DIR)/test-touch $(IMAGES_DIR)/dtbs.itb
+	$(HOSTCC) $(TEST_CFLAGS) -I$(OUT_DIR) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-touch tests/test_touch.c touch.c sha256.c -lfdt
+	$(OUT_DIR)/test-touch $(TOUCH_IMAGE)
 	$(HOSTCC) $(TEST_CFLAGS) -o $(OUT_DIR)/test-touch-i2c tests/test_touch_i2c.c
 	$(OUT_DIR)/test-touch-i2c
 	HOST_DIR="$(HOST_DIR)" IMAGES_DIR="$(IMAGES_DIR)" $(PYTHON) tests/test_maintenance.py
 
 clean:
-	$(RM) $(addprefix $(OUT_DIR)/,handoff.dtbo srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
+	$(RM) $(addprefix $(OUT_DIR)/,handoff.dtbo touch-meta.h srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
 		test-payload test-touch test-touch-i2c test-logo)

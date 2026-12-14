@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include <assert.h>
-#include <libfdt.h>
+#include <stdlib.h>
+#include <string.h>
+#include "touch-meta.h"
 #include <stdio.h>
 #include "touch.h"
 #include "touch-io.h"
@@ -130,6 +132,14 @@ void swio_release(void)
     ++releases;
 }
 
+static uint8_t *source;
+int falcon_touch_fetch(uint8_t *image, unsigned size)
+{
+    assert(size == FR4_LENGTH);
+    memcpy(image, source, size);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
@@ -137,20 +147,16 @@ int main(int argc, char **argv)
     assert(file && !fseek(file, 0, SEEK_END));
     long size = ftell(file);
     assert(size > 0 && !fseek(file, 0, SEEK_SET));
-    void *fit = malloc(size);
-    assert(fit && fread(fit, 1, size, file) == (size_t)size && !fclose(file));
-    assert(!fdt_check_full(fit, size));
-    int len;
-    int node = fdt_path_offset(fit, "/images/touch-fr4");
-    uint8_t *image = fdt_getprop_w(fit, node, "data", &len);
-    assert(image && len > 256 && len < (int)sizeof(flash));
-    memcpy(&target, image + len - 8, 4);
-    assert(target > 1 && target < UINT32_MAX - 1);
+    int len = size;
+    uint8_t *image = source = malloc(size);
+    uint8_t *fit = malloc(size);
+    assert(len == (int)FR4_LENGTH && fread(image, 1, size, file) == (size_t)size && !fclose(file));
+    target = FR4_VERSION;
 
     reset_state(image, len);
     image[16] ^= 1;
-    assert(falcon_touch_check(fit) < 0 && !bus_init && !attempts && !connects && !writes);
-    assert(!strcmp(last_event, "TOUCH IMAGE ERROR") && elapsed == 5000000);
+    assert(falcon_touch_check(fit) < 0 && bus_init && attempts == 6 && !connects && !writes);
+    assert(!strcmp(last_event, "TOUCH IMAGE ERROR") && elapsed == 5100000);
     image[16] ^= 1;
     reset_state(image, len);
     replies[0] = CURRENT;
@@ -180,7 +186,7 @@ int main(int argc, char **argv)
     reset_state(image, len);
     present = false;
     assert(falcon_touch_check(fit) < 0 && attempts == 6 && resets == 1 && connects == 1);
-    assert(!reads && !writes && elapsed == 100000 && !strcmp(last_event, "NO TouchPad!"));
+    assert(!reads && !writes && elapsed == 10100000 && !strcmp(last_event, "NO TouchPad!"));
     assert(!strcmp(last_detail, "Please press key or touch to continue........"));
     reset_state(image, len);
     present = false;
@@ -199,6 +205,7 @@ int main(int argc, char **argv)
     flash[0] ^= 1;
     write_ok = false;
     assert(falcon_touch_check(fit) < 0 && writes == 1 && attempts == 1 && releases == 1);
+    free(source);
     free(fit);
     puts("Falcon touch integrity, cold readiness, repair boundaries, cleanup and timing passed");
 }

@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-#include <libfdt.h>
+#include <string.h>
+#include "touch-meta.h"
+#include <stdbool.h>
+#include <stddef.h>
 #include "touch.h"
 #include "touch-io.h"
 #include "sha256.h"
@@ -54,27 +57,13 @@ static bool program(const uint8_t *image, unsigned size)
     return ok && closed && restarted;
 }
 
-int falcon_touch_check(const void *fit)
-{
-    int length, alg_len, digest_len;
-    int node = fdt_path_offset(fit, "/images/touch-fr4");
-    int hash = node >= 0 ? fdt_subnode_offset(fit, node, "hash") : -1;
-    const char *error = "TOUCH IMAGE ERROR";
-    if (hash < 0)
-        goto fail;
-    const char *alg = fdt_getprop(fit, hash, "algo", &alg_len);
-    const uint8_t *expected = fdt_getprop(fit, hash, "value", &digest_len);
-    const uint8_t *image = fdt_getprop(fit, node, "data", &length);
-    if (!image || length <= TOUCH_VERSION_SIZE || length > (int)CH32_FLASH_SIZE ||
-        (length & 3) || !expected || digest_len != 32 ||
-        !alg || alg_len != sizeof("sha256") || memcmp(alg, "sha256", alg_len))
-        goto fail;
-    uint32_t target = version(image + length - TOUCH_VERSION_SIZE);
-    uint8_t actual[32];
-    sha256(image, length, actual);
-    if (!target || memcmp(actual, expected, sizeof(actual)))
-        goto fail;
+uint32_t touch_actual;
 
+int falcon_touch_check(uint8_t *image)
+{
+    static const uint8_t expected[32] = FR4_HASH;
+    const char *error = "TOUCH IMAGE ERROR";
+    uint8_t actual[32];
     falcon_touch_bus_init();
     bool responded = false;
     uint32_t current = installed_version(&responded);
@@ -85,24 +74,32 @@ int falcon_touch_check(const void *fit)
         delay_us(VERSION_RETRY_US);
         current = installed_version(&responded);
     }
-    if (current >= target) {
+    touch_actual = current;
+    if (current >= FR4_VERSION) {
         falcon_payload_mark("touch-current");
         return 0;
     }
+    if (falcon_touch_fetch(image, FR4_LENGTH))
+        goto fail;
+    sha256(image, FR4_LENGTH, actual);
+    if (memcmp(actual, expected, sizeof(actual)))
+        goto fail;
     error = "TOUCH WRITE ERROR";
     uint32_t id = 0;
     if (!ch32_link_connect(&id)) {
         if (responded || id)
             goto fail;
         falcon_touch_status("NO TouchPad!", "Please press key or touch to continue........");
+        delay_us(10000000);
         return -1;
     }
     falcon_touch_status("TOUCH UPDATE", NULL);
-    if (!program(image, length))
+    if (!program(image, FR4_LENGTH))
         goto fail;
     delay_us(VERSION_RETRY_US);
     error = "TOUCH RESTART ERROR";
-    if (installed_version(&responded) != target)
+    touch_actual = installed_version(&responded);
+    if (touch_actual != FR4_VERSION)
         goto fail;
     falcon_touch_status("TOUCH UPDATED", NULL);
     return 0;
