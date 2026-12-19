@@ -1,10 +1,76 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <assert.h>
 #include <setjmp.h>
+#include <string.h>
 #define SRGNBOOT_C8 1
 #include "recovery/platform.h"
 
 static u64 ms;
+static uintptr_t front, drawn;
+
+/* Only hart 0's machine context, LCD priority and its pending word are
+ * accessible. Other requests must survive even in the same pending word. */
+static struct {
+    u32 enable[6], priority, threshold;
+} plic, original;
+static u32 pending;
+static unsigned claims, completions, writes;
+enum Reply { Normal, Delayed, Reassert, Stuck, NoClaim, Unexpected };
+static enum Reply reply;
+
+static u32 *PlicRegister(uintptr_t addr)
+{
+    if (addr == 0x100001a8) return &plic.priority;
+    if (addr == 0x10200000) return &plic.threshold;
+    assert(addr >= 0x10002000 && addr < 0x10002018 && !(addr & 3));
+    return &plic.enable[(addr - 0x10002000) / 4];
+}
+
+static u32 ReadPlic(uintptr_t addr)
+{
+    assert(!front);
+    if (addr == 0x1000100c) return pending;
+    if (addr != 0x10200004) return *PlicRegister(addr);
+    for (unsigned i = 0; i < 6; ++i)
+        assert(plic.enable[i] == (i == 3 ? BIT(10) : 0));
+    assert(plic.priority > plic.threshold && (pending & BIT(10)));
+    ++claims;
+    if (reply == Unexpected) return 107;
+    if (reply == NoClaim || (reply == Delayed && claims <= 2)) return 0;
+    pending &= ~BIT(10);
+    return 106;
+}
+
+static void WritePlic(u32 value, uintptr_t addr)
+{
+    assert(!front);
+    ++writes;
+    if (addr != 0x10200004) {
+        *PlicRegister(addr) = value;
+        return;
+    }
+    assert(value == 106 && !(pending & BIT(10)) && plic.enable[3] == BIT(10));
+    ++completions;
+    if (reply == Stuck || (reply == Reassert && completions == 1))
+        pending |= BIT(10);
+}
+
+static void SetupPlic(enum Reply mode, bool lcd)
+{
+    for (unsigned i = 0; i < 6; ++i)
+        plic.enable[i] = 0x80000801u + i;
+    plic.threshold = 7;
+    plic.priority = 0;
+    original = plic;
+    pending = BIT(11) | (lcd ? BIT(10) : 0);
+    claims = completions = writes = 0;
+    reply = mode;
+}
+
+#undef readl
+#undef writel
+#define readl ReadPlic
+#define writel WritePlic
 #define counter_ticks() (ms * 24000)
 #define udelay(us) (ms += (us) / 1000)
 #include "../charge.c"
@@ -16,7 +82,6 @@ enum Scenario {
 static enum Scenario scenario;
 static jmp_buf cut;
 static unsigned draws, starts, stops, flips, samples, publishes;
-static uintptr_t front, drawn;
 static u64 first;
 
 void ChargeInitPins(void) {}
@@ -96,14 +161,17 @@ void ChargeDone(void)
 static void Check(enum Scenario mode, u64 expected, bool boot)
 {
     scenario = mode;
+    SetupPlic(Normal, true);
     ms = 100;
     draws = starts = stops = flips = samples = publishes = front = drawn = 0;
     if (setjmp(cut)) {
         assert(!boot && stops == (mode != NoPanel));
     } else {
-        RunChargeMode();
+        assert(RunChargeMode());
         assert(boot && !front && stops == (mode != HoldWithoutPanel));
     }
+    assert(!memcmp(&plic, &original, sizeof(plic)));
+    assert(boot ? (completions == 1 && pending == BIT(11)) : !writes);
     assert(ms >= expected && ms < expected + 50);
     assert(samples && starts && (mode == NoPanel || mode == HoldWithoutPanel || starts == 1));
     if (mode == Unknown) assert(first == 2350);
@@ -111,8 +179,24 @@ static void Check(enum Scenario mode, u64 expected, bool boot)
     if (mode == Renew) assert(samples > 120 && flips > 800);
 }
 
+static void CheckDrain(enum Reply mode, bool lcd, bool success, unsigned reads, unsigned acks)
+{
+    SetupPlic(mode, lcd);
+    assert(DrainChargeTcon() == success);
+    assert(claims == reads && completions == acks);
+    assert((writes != 0) == lcd);
+    assert(pending == (BIT(11) | (success ? 0 : BIT(10))));
+    assert(!memcmp(&plic, &original, sizeof(plic)));
+}
+
 int main(void)
 {
+    CheckDrain(Normal, false, true, 0, 0);
+    CheckDrain(Delayed, true, true, 3, 1);
+    CheckDrain(Reassert, true, true, 2, 2);
+    CheckDrain(Stuck, true, false, 16, 16);
+    CheckDrain(NoClaim, true, false, 16, 0);
+    CheckDrain(Unexpected, true, false, 1, 0);
     Check(Timeout, 10100, false);
     Check(FullBattery, 10100, false);
     Check(Idle, 10100, false);

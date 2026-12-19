@@ -22,8 +22,55 @@ static u64 NowMs(void)
     return counter_ticks() / 24000;
 }
 
-/* Only a confirmed long press returns. A power-off request never resumes boot. */
-void RunChargeMode(void)
+/* D1s LCD0 is PLIC source 106. WaitForScan can leave a request latched
+ * even after panel shutdown has cleared GINT0. The hart's IRQs stay masked. */
+static bool DrainChargeTcon(void)
+{
+    enum { Lcd = 106, LastSource = 175, Words = LastSource / 32 + 1, Bank = Lcd / 32 };
+    const u32 bit = BIT(Lcd % 32);
+    const uintptr_t plic = 0x10000000, priority = plic + 4 * Lcd;
+    const uintptr_t pending = plic + 0x1000 + 4 * Bank, mie = plic + 0x2000;
+    const uintptr_t threshold = plic + 0x200000, claim = threshold + 4;
+    u32 saved[Words];
+
+    if (!(readl(pending) & bit))
+        return true;
+
+    /* Claim is destructive. Isolate LCD0 in hart 0's M-mode context first. */
+    u32 oldPriority = readl(priority), oldThreshold = readl(threshold);
+    for (unsigned i = 0; i < Words; ++i) {
+        saved[i] = readl(mie + 4 * i);
+        writel(0, mie + 4 * i);
+    }
+    writel(1, priority);
+    writel(0, threshold);
+    writel(bit, mie + 4 * Bank);
+
+    /* Allow arbitration and re-sampling after completion, but never spin
+     * forever on an asserted line. Complete while the source is enabled. */
+    bool unexpected = false;
+    for (unsigned i = 0; i < 16; ++i) {
+        udelay(1);
+        if (!(readl(pending) & bit))
+            break;
+        u32 irq = readl(claim);
+        if (irq == Lcd)
+            writel(irq, claim);
+        else if (irq) {
+            unexpected = true;
+            break;
+        }
+    }
+    writel(0, mie + 4 * Bank);
+    writel(oldThreshold, threshold);
+    writel(oldPriority, priority);
+    for (unsigned i = 0; i < Words; ++i)
+        writel(saved[i], mie + 4 * i);
+    return !unexpected && !(readl(pending) & bit);
+}
+
+/* Only a confirmed long press returns. False means the IRQ did not drain. */
+bool RunChargeMode(void)
 {
     ChargeInitPins();
     u64 start = NowMs(), deadline = start + 4000;
@@ -50,7 +97,8 @@ void RunChargeMode(void)
             /* Stop XRGB DMA before the normal boot path sets up C8 from scratch. */
             if (lit)
                 epass_panel_stop();
-            return;
+            /* An earlier stop or a failed first scan may also have raised LCD0. */
+            return DrainChargeTcon();
         }
 
         if (!stopping && now >= sample) {

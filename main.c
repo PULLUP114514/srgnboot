@@ -326,10 +326,14 @@ void falcon_main(u64 start, unsigned entry_mode)
         ulong status;
         __asm__ volatile("csrrs %0, mstatus, %1\ncsrw 0x003, zero"
                          : "=r"(status) : "r"(3UL << 13) : "memory");
-        RunChargeMode();
+        bool irqDrained = RunChargeMode();
         __asm__ volatile("csrw mstatus, %0" :: "r"(status) : "memory");
         if (!(clock & (7u << 24)))
             writel(clock, CCU_BASE + 0xd00);
+        if (!irqDrained) {
+            falcon_report_boot_screen(false);
+            falcon_fail("charge-tcon-irq", -1);
+        }
         falcon_payload_mark("charge-to-boot");
     }
     rc = falcon_nand_init();
