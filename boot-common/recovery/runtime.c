@@ -15,6 +15,17 @@ void *memcpy(void *dest, const void *src, size_t length)
 void *memset(void *dest, int value, size_t length)
 {
     u8 *out = dest;
+#ifdef SRGNBOOT_PACKED
+    /* Clear aligned XRGB scanlines in words, not 3.5 MiB of byte stores. */
+    typedef u64 Word __attribute__((may_alias));
+    if (!value && !((uintptr_t)out & 7)) {
+        while (length >= sizeof(Word)) {
+            *(Word *)out = 0;
+            out += sizeof(Word);
+            length -= sizeof(Word);
+        }
+    }
+#endif
     for (size_t i = 0; i < length; ++i)
         out[i] = value;
     return dest;

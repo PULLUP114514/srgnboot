@@ -28,7 +28,6 @@ static struct boot_screen_colors screen_colors;
 static bool log_active;
 static char early_log[192];
 static unsigned early_len;
-static void cache_publish(void);
 
 static void uart_divisor(unsigned divisor)
 {
@@ -129,7 +128,7 @@ static void cache_enable(void)
                         "r"(0x11ffUL), "r"(0x16e30cUL) : "memory");
 }
 
-static void cache_publish(void)
+void cache_publish(void)
 {
     /* C906 dcache.ciall + sync.i publish DDR writes to DE2 and the next stage. */
     __asm__ volatile(".long 0x0030000b\n.long 0x01a0000b\nfence.i" ::: "memory");
@@ -228,7 +227,7 @@ static void read_sid(u32 sid[4])
         sid[i] = readl(SID_CHIP_ID + i * sizeof(sid[0]));
 }
 
-static bool start_display(unsigned dram_mib)
+static bool start_display(unsigned dram_mib, bool live)
 {
     const uintptr_t egon = 0x20000;
     u32 *palette = (void *)LOGO_PALETTE_ADDR;
@@ -253,7 +252,9 @@ static bool start_display(unsigned dram_mib)
     falcon_payload_mark(source == LOGO_CUSTOM ? "logo-custom-c8" :
                         source == LOGO_BAD ? "logo-bad-bios-c8" : "logo-bios-c8");
     cache_publish();
-    if (!epass_panel_start_c8(LOGO_FB_ADDR, palette, falcon_prefetch_kernel)) {
+    if (live && ChargeHandoff(LOGO_FB_ADDR, palette)) {
+        falcon_prefetch_kernel();
+    } else if (!epass_panel_start_c8(LOGO_FB_ADDR, palette, falcon_prefetch_kernel)) {
         log_active = false;
         falcon_payload_mark("panel-failed");
         return false;
@@ -313,16 +314,42 @@ void falcon_main(u64 start, unsigned entry_mode)
         if (rc)
             falcon_fail("ota-failed", rc);
     }
-    int rc = falcon_nand_init();
-    if (rc)
-        falcon_fail("nand-init-failed", rc);
-    falcon_payload_mark("nand-quad");
-    rc = falcon_read_identity(srgn_bootinfo);
+    int rc = falcon_read_identity(srgn_bootinfo);
     if (rc)
         falcon_fail("bootinfo-failed", rc);
-    display_ready = start_display(dram_mib);
-    if (bmc_boot && falcon_report_boot_screen(display_ready))
-        falcon_payload_mark("bmc-screen-unacknowledged");
+    bool charging = FalconSelectChargeBoot(bmc_boot), live = false;
+    if (charging) {
+        /* FEL can leave the core on the 24 MHz oscillator. Use the already
+         * locked PERIPH0 / 2 for rendering in that case only. */
+        u32 clock = readl(CCU_BASE + 0xd00);
+        if (!(clock & (7u << 24)))
+            clrsetbits_le32(CCU_BASE + 0xd00, (7u << 24) | 31u, (4u << 24) | 1u);
+        /* Only the animation object uses floating point. Restore FS before SBI. */
+        ulong status;
+        __asm__ volatile("csrrs %0, mstatus, %1\ncsrw 0x003, zero"
+                         : "=r"(status) : "r"(3UL << 13) : "memory");
+        live = RunChargeMode();
+        __asm__ volatile("csrw mstatus, %0" :: "r"(status) : "memory");
+        if (!(clock & (7u << 24)))
+            writel(clock, CCU_BASE + 0xd00);
+        falcon_payload_mark("charge-to-boot");
+    }
+    rc = falcon_nand_init();
+    if (rc) {
+        if (charging)
+            falcon_report_boot_screen(false);
+        falcon_fail("nand-init-failed", rc);
+    }
+    falcon_payload_mark("nand-quad");
+    display_ready = start_display(dram_mib, live);
+    if (bmc_boot) {
+        /* Retry the charge handoff once if the watchdog switch was not acknowledged. */
+        rc = falcon_report_boot_screen(display_ready);
+        if (charging && rc)
+            rc = falcon_report_boot_screen(display_ready);
+        if (rc)
+            falcon_payload_mark("bmc-screen-unacknowledged");
+    }
     int touch_rc = bmc_boot ? falcon_touch_check((void *)0x41000000UL) : -1;
     struct falcon_boot_info info;
     rc = falcon_load(display_ready, &info);

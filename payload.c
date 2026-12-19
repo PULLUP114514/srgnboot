@@ -23,6 +23,7 @@ extern const unsigned char falcon_handoff[], falcon_handoff_end[];
 struct board_identity {
     const char *model;
     const char *extra_cmdline, *bootinfo;
+    bool charge;
 };
 static struct board_identity board;
 unsigned falcon_verbose = 1;
@@ -61,9 +62,11 @@ int falcon_read_identity(const char *bootinfo)
         unsigned len = strlen(value);
         if (len && value[len - 1] == '\r')
             value[--len] = 0;
-        if (!len)
+        if (!strcmp(key, "charge"))
+            board.charge = len == 1 && *value == '1';
+        else if (!len)
             continue;
-        if (!strcmp(key, "platform")) {
+        else if (!strcmp(key, "platform")) {
             if (strcmp(value, PLATFORM))
                 return -40;
         } else if (!strcmp(key, "model")) {
@@ -75,6 +78,15 @@ int falcon_read_identity(const char *bootinfo)
             falcon_verbose = *value - '0';
     }
     return 0;
+}
+
+bool FalconSelectChargeBoot(bool bmc_boot)
+{
+    /* Consume the BMC-only field once. Never parse or rewrite Linux arguments. */
+    if (!bmc_boot || !board.charge)
+        return false;
+    board.charge = false;
+    return true;
 }
 
 __attribute__((weak)) void falcon_payload_mark(const char *name)

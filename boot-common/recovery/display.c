@@ -63,6 +63,7 @@
 #define MIXER_PALETTE_ACCESS	BIT(3)
 
 #define MIXER_FBFMT_RGB565	10
+#define MIXER_FBFMT_XRGB8888	4
 #define MIXER_FBFMT_C8		0x1b
 #define MIXER_BLD_MODE_DEF	0x03010301
 #define MIXER_COLOR_BLACK	0xff000000
@@ -218,6 +219,7 @@
 #define PIO_PORT(p)		(D1_PIO_BASE + (p) * 0x30)
 #define PIO_CFG(p, pin)		(PIO_PORT(p) + 0x00 + ((pin) / 8) * 4)
 #define PIO_DAT(p)		(PIO_PORT(p) + 0x10)
+#define PIO_PULL0(p)		(PIO_PORT(p) + 0x24)
 #define PIO_DRV(p, pin)		(PIO_PORT(p) + 0x14 + ((pin) / 8) * 4)
 #define PIO_BANK_D		3
 
@@ -437,7 +439,16 @@ static void splash_pinmux(struct splash_panel *p)
 
 /* ---- DE2 mixer ------------------------------------------------------ */
 
-static void splash_mixer_setup(struct splash_panel *p, ulong fb, bool indexed)
+static void SetUiBuffer(ulong fb, unsigned format)
+{
+	void __iomem *m = D1_MIXER0_BASE;
+	unsigned bytes = format == MIXER_FBFMT_C8 ? 1 : format == MIXER_FBFMT_RGB565 ? 2 : 4;
+	writel(0xff000000 | (format << 8) | BIT(1) | BIT(0), m + MIXER_UI_ATTR);
+	writel(RECOVERY_WIDTH * bytes, m + MIXER_UI_PITCH);
+	writel((u32)fb, m + MIXER_UI_TOP_LADDR);
+}
+
+static void splash_mixer_setup(struct splash_panel *p, ulong fb, unsigned format)
 {
 	void __iomem *m = D1_MIXER0_BASE;
 	u32 size = (p->vact - 1) << 16 | (p->hact - 1);
@@ -450,13 +461,9 @@ static void splash_mixer_setup(struct splash_panel *p, ulong fb, bool indexed)
 	for (i = 0; i < 2; i++)			/* 1 VI + 1 UI channel */
 		writel(MIXER_BLD_MODE_DEF, m + MIXER_BLD_MODE(i));
 
-	u32 attr = 0xff000000 | (indexed ? MIXER_FBFMT_C8 : MIXER_FBFMT_RGB565) << 8 |
-	           BIT(1) | BIT(0);
-	writel(attr, m + MIXER_UI_ATTR);
+	SetUiBuffer(fb, format);
 	writel(size, m + MIXER_UI_SIZE);
 	writel(0, m + MIXER_UI_COORD);
-	writel(indexed ? p->hact : p->hact * 2, m + MIXER_UI_PITCH);
-	writel((u32)fb, m + MIXER_UI_TOP_LADDR);
 	writel(size, m + MIXER_UI_OVL_SIZE);
 
 	/* blender pipe 0 <- channel 1 */
@@ -836,6 +843,21 @@ static int splash_panel_init(struct splash_panel *p, void (*sleep_out_work)(void
 
 /* ---- backlight --------------------------------------------------------- */
 
+void ChargeInitPins(void)
+{
+	/* PG7 is the active-low power key. Hold PG4 low until the first scan. */
+	reg_setclr(PIO_PULL0(6), 1u << 14, 3u << 14);
+	pio_set_func(6, 7, 0);
+	reg_setclr(PIO_PULL0(6), 2u << 8, 3u << 8);
+	clrbits_le32(PIO_DAT(6), BIT(4));
+	pio_set_func(6, 4, PIN_FUNC_GPIO_OUT);
+}
+
+bool ChargeKeyDown(void)
+{
+	return !(readl(PIO_DAT(6)) & BIT(7));
+}
+
 static void splash_backlight_on(struct splash_panel *p)
 {
 	void __iomem *b = D1_PWM_BASE;
@@ -898,7 +920,21 @@ void epass_panel_stop(void)
 }
 
 
-static bool panel_start(uintptr_t framebuffer, const u32 *palette, void (*sleep_out_work)(void))
+/* D1 mixer writes are live even with DBUFF. Wait for a fresh TRI_FINISH
+ * before enabling PWM or recycling a buffer. Boot runs with IRQs masked. */
+static bool WaitForScan(void)
+{
+    void *irq = D1_TCON_LCD0_BASE + TCON_GINT0;
+    u32 status;
+    /* TRI_FINISH latches with IRQ delivery masked. Never pend LCD0 in the PLIC. */
+    writel(0, irq);
+    int timeout = readl_poll_timeout(irq, status, status & BIT(11), 40000);
+    writel(0, irq);
+    return !timeout;
+}
+
+static bool panel_start(uintptr_t framebuffer, const u32 *palette, void (*sleep_out_work)(void),
+                        unsigned format)
 {
     struct splash_panel panel = {
         .pclk_khz = RECOVERY_PCLK_KHZ, .lanes = RECOVERY_LANES,
@@ -920,7 +956,9 @@ static bool panel_start(uintptr_t framebuffer, const u32 *palette, void (*sleep_
     if (splash_clocks_on(&panel))
         return false;
     splash_pinmux(&panel);
-    splash_mixer_setup(&panel, framebuffer, palette != NULL);
+    /* Bring up the link at the same scanout bandwidth as the boot screen. */
+    splash_mixer_setup(&panel, framebuffer,
+                       format == MIXER_FBFMT_XRGB8888 ? MIXER_FBFMT_C8 : format);
     splash_tcon_setup(&panel);
     splash_dsi_setup(&panel);
     splash_dphy_on(&panel);
@@ -938,20 +976,65 @@ static bool panel_start(uintptr_t framebuffer, const u32 *palette, void (*sleep_
         /* The first frame with the completed CLUT must reach the panel before PWM. */
         mdelay(DIV_ROUND_UP(panel.htotal * panel.vtotal, panel.pclk_khz));
     }
+    if (format == MIXER_FBFMT_XRGB8888) {
+        if (!WaitForScan()) {
+            epass_panel_stop();
+            return false;
+        }
+        SetUiBuffer(framebuffer, format);
+        writel(1, D1_MIXER0_BASE + MIXER_GLOBAL_DBUFF);
+        if (!WaitForScan()) {
+            epass_panel_stop();
+            return false;
+        }
+    }
     splash_backlight_on(&panel);
     return true;
 }
 
 bool epass_panel_start(uintptr_t framebuffer)
 {
-    return panel_start(framebuffer, NULL, NULL);
+    return panel_start(framebuffer, NULL, NULL, MIXER_FBFMT_RGB565);
 }
 
 #ifdef SRGNBOOT_C8
 bool epass_panel_start_c8(uintptr_t framebuffer, const u32 palette[256],
                           void (*sleep_out_work)(void))
 {
-    return panel_start(framebuffer, palette, sleep_out_work);
+    return panel_start(framebuffer, palette, sleep_out_work, MIXER_FBFMT_C8);
+}
+
+bool ChargeStart(uintptr_t fb)
+{
+    return panel_start(fb, NULL, NULL, MIXER_FBFMT_XRGB8888);
+}
+
+bool ChargeHandoff(uintptr_t fb, const u32 palette[256])
+{
+    /* Keep DSI and the panel streaming. Hide the palette change behind PWM off. */
+    clrbits_le32(D1_PWM_BASE + PWM_ENABLE, BIT(5));
+    pio_set_output(6, 4, 0);
+    if (!WaitForScan()) goto fail;
+    SetUiBuffer(fb, MIXER_FBFMT_C8);
+    writel(1, D1_MIXER0_BASE + MIXER_GLOBAL_DBUFF);
+    if (!WaitForScan()) goto fail;
+    upload_ui_palette(palette);
+    if (!WaitForScan()) goto fail;
+    setbits_le32(D1_PWM_BASE + PWM_ENABLE, BIT(5));
+    pio_set_func(6, 4, PIN_FUNC_PWM5);
+    return true;
+fail:
+    epass_panel_stop();
+    return false;
+}
+
+bool ChargeFlip(uintptr_t fb)
+{
+    if (!WaitForScan())
+        return false;
+    writel((u32)fb, D1_MIXER0_BASE + MIXER_UI_TOP_LADDR);
+    writel(1, D1_MIXER0_BASE + MIXER_GLOBAL_DBUFF);
+    return true;
 }
 #endif
 

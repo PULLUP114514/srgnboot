@@ -35,13 +35,19 @@ TEST_LDFLAGS = -L$(HOST_DIR)/lib -Wl,-rpath,$(HOST_DIR)/lib
 all: $(OUT_DIR)/srgnboot.bin
 
 ifeq ($(findstring SRGNBOOT_QC_DDR,$(EXTRA_CPPFLAGS)),)
-LATE = nand.c boot_logo.c $(RECOVERY)/display.c maintenance.c sha256.c touch.c touch-io.c \
+LATE = nand.c boot_logo.c $(RECOVERY)/display.c maintenance.c charge.c $(OUT_DIR)/animation.o sha256.c touch.c touch-io.c \
        $(BOOT_COMMON)/ch32_flash.c $(BOOT_COMMON)/swio.c payload.c payload-string.c payload-data.S \
        $(FDT_SOURCES) flash.c dfu.c ota.c
 SOURCES := $(filter-out $(LATE),$(SOURCES)) $(OUT_DIR)/late.o
-BOOT_CPPFLAGS += -DSRGNBOOT_PACKED
+# In Z_SOLO mode on LP64, zlib otherwise uses 64-bit entries for the CRC32 table.
+BOOT_CPPFLAGS += -DSRGNBOOT_PACKED -DZ_U4=unsigned
 LINK_SCRIPT = packed.ld
 PACK_DATA = --payload $(OUT_DIR)/payload.bin
+# Only the renderer needs the C906 FPU. Keep the boot ABI and avoid libc/libm.
+$(OUT_DIR)/animation.o: animation.c animation.h Makefile | $(OUT_DIR)
+	$(CC) $(CFLAGS) -march=rv64imafdc_zicsr_zifencei -fno-math-errno \
+		-Dsqrtf=__builtin_sqrtf -Dfabsf=__builtin_fabsf -Dlroundf=__builtin_lroundf -c $< -o $@
+
 $(OUT_DIR)/late.o: $(LATE) $(HEADERS) $(OUT_DIR)/touch-meta.h $(OUT_DIR)/handoff.dtbo Makefile
 	$(CC) $(CFLAGS) -I$(OUT_DIR) $(BOOT_CPPFLAGS) -Wa,-I,$(OUT_DIR) -nostdlib -r -o $@ $(LATE)
 else
@@ -70,6 +76,12 @@ $(OUT_DIR)/srgnboot.bin: $(OUT_DIR)/srgnboot.raw $(RECOVERY)/egon.py
 	$(PYTHON) $(RECOVERY)/egon.py $(PACK_DATA) --nm $(CROSS_COMPILE)nm --logo-elf $(OUT_DIR)/srgnboot.elf $< $@
 
 test: all
+	$(HOSTCC) $(TEST_CFLAGS) -O2 -o $(OUT_DIR)/test-animation tests/test_animation.c animation.c -lm
+	$(OUT_DIR)/test-animation
+	$(HOSTCC) $(TEST_CFLAGS) -o $(OUT_DIR)/test-charge tests/test_charge.c
+	$(OUT_DIR)/test-charge
+	$(HOSTCC) $(TEST_CFLAGS) -O2 -Wno-sign-compare -o $(OUT_DIR)/test-charge-display tests/test_charge_display.c
+	$(OUT_DIR)/test-charge-display
 	$(HOSTCC) $(TEST_CFLAGS) -ffunction-sections -fdata-sections $(TEST_LDFLAGS) -Wl,--gc-sections \
 		-o $(OUT_DIR)/test-logo tests/test_logo.c boot_logo.c payload.c gunzip.c -lfdt -lz
 	$(OUT_DIR)/test-logo $(OUT_DIR)/srgnboot.bin
@@ -84,6 +96,16 @@ test: all
 	$(OUT_DIR)/test-flash $(IMAGES_DIR)/opensbi.itb
 	OUT_DIR="$(OUT_DIR)" HOST_DIR="$(HOST_DIR)" IMAGES_DIR="$(IMAGES_DIR)" $(PYTHON) tests/test_maintenance.py
 
+# Host-only preview using exactly the same drawing code as the bootloader.
+.PHONY: preview
+preview: $(OUT_DIR)/preview.mp4
+
+$(OUT_DIR)/preview.mp4: tests/preview.c animation.c animation.h | $(OUT_DIR)
+	$(HOSTCC) $(TEST_CFLAGS) -O2 -o $(OUT_DIR)/preview tests/preview.c animation.c -lm
+	$(OUT_DIR)/preview | ffmpeg -loglevel error -y -f rawvideo -pixel_format bgr0 \
+		-video_size 720x1280 -framerate 30 -i - -pix_fmt yuv420p -c:v libx264 \
+		-crf 16 -movflags +faststart $@
+
 clean:
-	$(RM) $(addprefix $(OUT_DIR)/,payload.bin late.o handoff.dtbo touch-meta.h srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
-		test-payload test-touch test-touch-i2c test-logo test-flash)
+	$(RM) $(addprefix $(OUT_DIR)/,payload.bin late.o animation.o handoff.dtbo touch-meta.h srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
+		preview preview.mp4 test-animation test-charge test-charge-display test-payload test-touch test-touch-i2c test-logo test-flash)

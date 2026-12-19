@@ -58,6 +58,13 @@ typedef uint64_t u64;
 typedef unsigned long ulong;
 static u64 now;
 static u64 counter_ticks(void) { return now; }
+static jmp_buf powered_off;
+static int power_step;
+static void mdelay(unsigned ms) {
+    assert(ms == 400);
+    if (power_step == 5) longjmp(powered_off, 1);
+    assert(power_step == 3 || power_step == 4);
+}
 """)
         source = source[:source.index("int falcon_spi_init")] + """
 static int spi_transfer(const u8 *out, u8 *in);
@@ -82,7 +89,21 @@ static int spi_transfer(const u8 *out, u8 *in) {
     ++uart_requests;
     last_reply = (struct runtime_frame){ .magic = RUNTIME_MAGIC, .version = 1,
         .seq = q->seq, .op = q->op | 0x80000000u, .epoch = 123 };
-    if (q->op == 1) {
+    if (power_step >= 0) {
+        /* Lost GET, fresh GET, then only CHARGE_DONE, even after a lost
+         * reply and a response from a different epoch. */
+        assert(power_step < 5 && q->op == (power_step < 2 ? 1u : 9u));
+        assert(q->epoch == (q->op == 1 ? 0u : 123u));
+        for (size_t i = offsetof(struct runtime_frame, result_or_length);
+             i < offsetof(struct runtime_frame, crc); ++i) assert(!out[i]);
+        if (power_step == 2) ++last_reply.seq;
+        if (power_step == 3) ++last_reply.epoch;
+        ++power_step;
+    } else if (q->op == 1 && q->epoch == 0x47524843u) {
+        assert(!q->result_or_length);
+        last_reply.reserved[1] = 22;
+        last_reply.reserved[3] = 73;
+    } else if (q->op == 1) {
         assert(!q->epoch && !q->result_or_length);
     } else {
         assert(q->op == 4 && q->epoch == 123 && q->result_or_length == strlen(q->data));
@@ -106,6 +127,18 @@ int main(void) {
     void *base = (void *)0x40000000UL;
     assert(mmap(base, 64UL << 20, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == base);
+    power_step = -1;
+    unsigned flags, soc;
+    assert(ChargeSample(&flags, &soc) && flags == 22 && soc == 73);
+    uart_mode = 4;
+    assert(!ChargeSample(&flags, &soc));
+    power_step = 0;
+    ChargeDone();  /* GET CRC still invalid: no shutdown was requested. */
+    assert(power_step == 1);
+    uart_mode = 0;
+    if (!setjmp(powered_off)) ChargeDone();
+    assert(power_step == 5);
+    power_step = -1;
     for (uart_mode = 0; uart_mode <= 4; ++uart_mode) {
         uart_requests = 0;
         int expected[] = {1, 0, 0, -EIO, 0};
