@@ -94,6 +94,11 @@ unsigned long recovery_dram_init(void);
 bool epass_enable_periph_pll(void);
 bool epass_panel_start(uintptr_t framebuffer);
 #ifdef SRGNBOOT_C8
+void ChargeInitPins(void);
+bool ChargeKeyDown(void);
+bool ChargeStart(uintptr_t fb);
+bool ChargeFlip(uintptr_t fb);
+void cache_publish(void);
 bool epass_panel_start_c8(uintptr_t framebuffer, const u32 palette[256],
                           void (*sleep_out_work)(void));
 #endif

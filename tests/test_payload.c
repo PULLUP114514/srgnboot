@@ -78,11 +78,58 @@ static void image_matches(const char *path, unsigned long address)
 	assert(!fclose(f));
 }
 
+static unsigned DefaultBrightness(const void *dt)
+{
+	int len, bl = fdt_path_offset(dt, "/backlight");
+	const fdt32_t *level = fdt_getprop(dt, bl, "default-brightness-level", &len);
+	assert(level && len == sizeof(*level));
+	return fdt32_ld(level);
+}
+
+static void TestChargeBoot(void)
+{
+	static const char *const normal[] = {
+		"", "charge=", "charge=0", "charge=01", "charge=10", "charge=1 ",
+		"charge=1x", "recharge=1", "#charge=1", "model=charge=1",
+		"extracmd=charge=1", "extracmd=quiet charge=1 -- arg", "charge=1\ncharge=0",
+	};
+	for (unsigned i = 0; i < sizeof(normal) / sizeof(*normal); ++i)
+		assert(!falcon_read_identity(normal[i]) && !FalconSelectChargeBoot(true));
+
+	assert(!falcon_read_identity("charge=1\n"));
+	assert(!FalconSelectChargeBoot(false)); /* Direct FEL */
+	assert(FalconSelectChargeBoot(true));
+	assert(!FalconSelectChargeBoot(true));
+	assert(!falcon_read_identity("charge=1"));
+	assert(!falcon_read_identity("platform=srgncity\n") && !FalconSelectChargeBoot(true));
+
+	const char *mode = "verbose=2\nextracmd=quiet foo=\"a -- b\" -- arg\ncharge=1\r\n";
+	assert(!falcon_read_identity(mode) && FalconSelectChargeBoot(true));
+	assert(!FalconSelectChargeBoot(true));
+	struct falcon_boot_info info;
+	assert(!falcon_load(true, &info) && info.display_active && !panel_stops);
+	void *dt = (void *)FALCON_DTB_ADDR;
+	int chosen = fdt_path_offset(dt, "/chosen");
+	assert(fdt_getprop(dt, chosen, "srgn,keep-boot-display", NULL));
+	assert(fdt_path_offset(dt, "/chosen/framebuffer@43a01000") >= 0);
+	const char *args = fdt_getprop(dt, chosen, "bootargs", NULL);
+	assert(args && strstr(args, " init=/preinit ") && strstr(args, " quiet foo=\"a -- b\" -- arg"));
+	assert(!strstr(args, "charge=") && DefaultBrightness(dt) == 5);
+	assert(!strcmp(fdt_getprop(dt, chosen, "srgn,bootinfo", NULL), mode));
+	void *fast = falcon_fast_console_tree();
+	assert(fast && DefaultBrightness(fast) == 5);
+	const char *fast_args = fdt_getprop(fast, fdt_path_offset(fast, "/chosen"), "bootargs", NULL);
+	assert(fast_args && strstr(fast_args, " init=/preinit ") && !strstr(fast_args, "charge="));
+	assert(!falcon_load(false, &info) && !info.display_active);
+	assert(DefaultBrightness(dt) == 5 && !panel_stops);
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc == 2 && !chdir(argv[1]));
 	assert(mmap((void *)FALCON_SBI_ADDR, 64 << 20, PROT_READ | PROT_WRITE,
 		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == (void *)FALCON_SBI_ADDR);
+	TestChargeBoot();
 	identity = "platform=srgncity\r\nmodel=ArkEPassNext R0.6\nextracmd=example=1";
 	for (unsigned v = 0; v < 3; ++v) {
 		char field[] = "verbose=0\r\n";
@@ -99,6 +146,7 @@ int main(int argc, char **argv)
 	image_matches("fw_dynamic.bin", FALCON_SBI_ADDR);
 	image_matches("Image", FALCON_KERNEL_ADDR);
 	void *dt = (void *)FALCON_DTB_ADDR;
+	assert(DefaultBrightness(dt) == 5);
 	assert(!strcmp(fdt_getprop(dt, 0, "model", NULL), "ArkEPassNext R0.6"));
 	assert(!strcmp(fdt_getprop(dt, 0, "srgn,platform", NULL), "srgncity"));
 	assert(fdt_node_offset_by_compatible(dt, -1, "rhodesisland,epassnext-panel") >= 0);
@@ -159,6 +207,7 @@ int main(int argc, char **argv)
 	missing_mixer = true;
 	assert(!falcon_read_identity(identity) && !falcon_load(true, &info));
 	assert(panel_stops == 1 && !info.display_active);
+	assert(DefaultBrightness(dt) == 5);
 	assert(!strcmp(fdt_getprop(dt, 0, "model", NULL), "ArkEPassNext R0.6"));
 	assert(fdt_path_offset(dt, "/reserved-memory/splash-fb@43a00000") < 0);
 	assert(fdt_path_offset(dt, "/soc/other@5100000") >= 0);

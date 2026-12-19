@@ -6,31 +6,36 @@ SRAM 中运行，初始化 DDR2，探测 BMC 维护请求，在正常启动时�
 
 ## 构建
 
-在 eprv 工作区根目录直接构建，需要配套的 `ch32-touch.bin`（可用 `TOUCH_IMAGE` 指定），默认复用相邻 Buildroot 已构建的 RISC-V
-工具链、dtc、zlib 和 libfdt 源码。产物位于 `srgnboot/build/`。
+在工作区根目录运行以下命令。默认使用 `buildroot-next/output` 的 RISC-V
+工具链、dtc、zlib、libfdt 和 `ch32-touch.bin`。可用 `IMAGES_DIR` 指定其他
+输出树的镜像目录，或用 `TOUCH_IMAGE` 指定触控固件。产物位于 `packages/srgnboot/build/`。
 
 ```sh
-make -C srgnboot
+make -j8 -C packages/srgnboot
 ```
 
 源码入口为 [main.c](main.c)。若单独取出此目录，使用 GNU RISC-V GCC
 和 binutils、dtc、Python 3，以及已配置的 zlib 源码树和 libfdt 源码。
 
 ```sh
-make -C srgnboot CROSS_COMPILE=riscv64-linux-gnu- DTC=dtc \
+make -j8 -C packages/srgnboot CROSS_COMPILE=riscv64-linux-gnu- DTC=dtc \
     ZLIB_DIR=/path/to/zlib LIBFDT_DIR=/path/to/dtc/libfdt
 ```
 
 DDR、显示和 CH32 编程的共用源码位于 [boot-common](boot-common/)。
-在已有完整发布镜像的工作树中，`make -C srgnboot test` 可运行 eGON /
-C8 Logo 边界、FIT 装载、触控固件、GPIO I²C 及维护协议测试。
+在已有完整发布镜像的工作树中，`make -j8 -C packages/srgnboot test` 可运行 eGON /
+C8 Logo 边界、充电动画与按键、FIT 装载、触控固件、GPIO I²C 及维护协议测试。
+`make -j8 -C packages/srgnboot preview` 使用主机编译器和 FFmpeg 从
+[animation.c](animation.c) 生成十秒预览 `build/preview.mp4`。
 
 Buildroot 仍提供 `srgnboot` 构建入口。更新发布镜像并重新嵌入 BMC 应用时，
-从 eprv 工作区根目录执行以下命令。
+先在 `buildroot-next/local.mk` 中指定
+`SRGNBOOT_OVERRIDE_SRCDIR = $(abspath $(TOPDIR)/../packages/srgnboot)` 和配套的
+`EPASS_BMC_FIRMWARE_OVERRIDE_SRCDIR`，再从工作区根目录执行以下命令。
 
 ```sh
-make -C buildroot-next ch32-touch-firmware-rebuild srgnboot-rebuild
-make -C buildroot-next epass-bmc-firmware-rebuild
+make -j8 -C buildroot-next srgnboot-rebuild
+make -j8 -C buildroot-next epass-bmc-firmware-rebuild
 ```
 
 发布入口使用 `buildroot-next/output/images/srgnboot.bin`。
@@ -62,6 +67,20 @@ BMC 的 `key=value`、FIT 大小和跳转地址。2 档从 chip 行（y=78）到
 正常启动只在 2 档且显示交接有效时打开 OpenSBI 启动打印，维护模式 使用自己的打印设置。
 正常启动读取到的触控标识通过 `/chosen/srgn,touch-signature` 交给 Linux。
 
+关机充电时，BMC 在本次 bootinfo 末尾追加独立的一行 `charge=1`。
+只有 BMC 启动会消费该字段，`extracmd`、型号或注释中的相同文本不会触发充电。
+维护检查完成后，在访问物理 NAND 之前进入
+`RunChargeMode`。UI1 交替扫描两块 XRGB8888 帧缓冲，确认首帧完成后打开背光。
+SPI0 GET 携带 `CHRG` 心跳，保留触控取固件和 UART 协商所需的未 READY 状态。
+亮屏短按松手重计 10 秒。超时或持续放电 2.5 秒后关屏，停止心跳，通过普通 GET
+取得本轮 epoch，再发 `CHARGE_DONE`（op 9）。BMC 直接安排断电，保留启动失败计数。
+发出请求后即使应答丢失，首级也只在同一 epoch 重试，避免断电期间启动 Linux。
+长按 PG7 满 1.5 秒后，首级关闭充电背光和 XRGB 扫描，输出 `FALCON charge-to-boot`。
+随后走普通开机的 NAND 初始化、C8 开机画面、内核预读和 FIT 装载流程。
+切换时短暂灭屏，开机画面沿用原有 `verbose` 设置。D1s 不复位，Linux
+沿用设备树中的 `init=/preinit`。首级保留原始 `srgn,bootinfo` 和 `extracmd`，
+充电标记不加入 Linux 的 `bootargs`。FEL 和普通启动入口不变。
+
 已启动的显示通过 `/chosen` 下的 `rhodesisland,epass-c8-framebuffer`
 节点和 mixer0 的 IOMMU 映射交给 Linux。首个可见原生图层为 YUV 视频时，
 Linux 在 VI 上方保留原 C8 开机图，随面板刷新淡出；原生 UI 先就绪时直接接管。
@@ -91,7 +110,7 @@ BootROM 通过 SPI0 把组合 eGON 一次读到 SRAM `0x20000`。Logo 是一个�
 
 BMC 在 `+0x80` 开始的 768 字节区域填入 bootinfo。该区域位于固定入口之后，
 签名和长度位于 `+0x78`。板级信息与 Logo 都计入 BootROM 校验和。
-字段、扩展方式和 Linux 读取入口见[启动手册](../docs/boot-and-images.md)。
+字段、扩展方式和 Linux 读取入口见[启动说明](../../buildroot-next/README.md#关机充电)。
 
 UART 的 `logo-custom-c8`、`logo-bios-c8`、`logo-bad-bios-c8` 分别表示
 在文字画面中显示自定义图、仅显示文字，以及自定义图无效时仅显示文字。
@@ -129,4 +148,4 @@ USB 工具将首级副本标记为 `eGON.FEL`，初始化 DDR 返回 ROM 后写�
 Mostima 信箱，再调用 `0x20064` 进入 [DFU](dfu.c)。无线维护从正常启动入口
 探测 SPI0 请求，收到请求后直接通告阶段 2，支持[批量传输](ota.c)。
 首次切换协议须先单独更新 BMC 并重启。两条路径共用[分区与回读逻辑](flash.c)，复用正常启动的页眉和硬件信息。维护时中央显示镜像进度，底部四段黄条按当前镜像接收比例填充。
-见[刷写说明](../buildroot-next/FLASHING.md)。
+见[刷写说明](../../buildroot-next/FLASHING.md)。

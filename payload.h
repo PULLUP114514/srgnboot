@@ -12,6 +12,7 @@
 extern const char srgn_bootinfo[SRGN_BOOTINFO_SIZE];
 extern unsigned falcon_verbose;
 int falcon_read_identity(const char *bootinfo);
+bool FalconSelectChargeBoot(bool bmc_boot);
 const char *falcon_model(void);
 struct falcon_boot_info {
     unsigned dt_fit_bytes, sbi_fit_bytes, kernel_fit_bytes;
