@@ -112,6 +112,14 @@ void falcon_prefetch_kernel(void)
 	prefetched = count;
 }
 
+static int read_fit_part(unsigned base, unsigned span, unsigned offset, void *dst, unsigned size)
+{
+	int rc = falcon_nand_read(base, span, offset, dst, size);
+	if (rc)
+		falcon_fit_error(base, offset, rc);
+	return rc;
+}
+
 static int read_fit(unsigned base, unsigned span, unsigned offset, unsigned limit)
 {
 	void *fit = (void *)FIT_ADDR;
@@ -120,14 +128,14 @@ static int read_fit(unsigned base, unsigned span, unsigned offset, unsigned limi
 		first = prefetched;
 		prefetched = 0;
 		memcpy(fit, PREFETCH_ADDR, first);
-	} else if (falcon_nand_read(base, span, offset, fit, first))
+	} else if (read_fit_part(base, span, offset, fit, first))
 		return -1;
 	if (fdt_check_header(fit))
 		return -2;
 	unsigned size = fdt_totalsize(fit);
 	if (size > limit || size > span - offset)
 		return -3;
-	if (size > first && falcon_nand_read(base, span, offset + first,
+	if (size > first && read_fit_part(base, span, offset + first,
 					     (char *)fit + first, size - first))
 		return -4;
 	return fdt_check_full(fit, size) ? -5 : 0;

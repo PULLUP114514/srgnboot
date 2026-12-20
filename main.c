@@ -95,6 +95,24 @@ static void halt(void)
         __asm__ volatile("wfi");
 }
 
+/* Keep load-failed stage codes stable and report the underlying NAND fault. */
+void falcon_fit_error(unsigned base, unsigned offset, int error)
+{
+    puts_uart("FALCON FIT base=0x");
+    number_uart(base, 16);
+    puts_uart(" offset=0x");
+    number_uart(offset, 16);
+    if (nand_read_page() != ~0U) {
+        puts_uart(" page=");
+        number_uart(nand_read_page(), 10);
+    }
+    puts_uart(" NAND rc=");
+    if (error < 0)
+        putc_uart('-');
+    number_uart(error < 0 ? -(long)error : error, 10);
+    puts_uart("\r\n");
+}
+
 void falcon_fail(const char *stage, int error)
 {
     falcon_payload_mark(stage);

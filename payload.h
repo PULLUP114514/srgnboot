@@ -22,6 +22,7 @@ int falcon_load(bool boot_display, struct falcon_boot_info *info);
 void *falcon_fast_console_tree(void);
 void falcon_prefetch_kernel(void);
 int falcon_gunzip(const void *src, unsigned length, void *dest, unsigned capacity);
+void falcon_fit_error(unsigned base, unsigned offset, int error);
 void falcon_payload_mark(const char *name);
 void falcon_boot_sbi(unsigned long next_addr, unsigned long dtb) __attribute__((noreturn));
 void falcon_fail(const char *stage, int rc) __attribute__((noreturn));

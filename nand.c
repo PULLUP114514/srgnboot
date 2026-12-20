@@ -335,10 +335,18 @@ static int block_is_bad(unsigned block, bool *bad)
     return 0;
 }
 
+static unsigned last_page;
+
+unsigned nand_read_page(void)
+{
+    return last_page;
+}
+
 int falcon_nand_read(unsigned base, unsigned span, unsigned logical,
                      void *dst, unsigned size)
 {
     unsigned capacity = nand_capacity();
+    last_page = ~0U;
     if ((base % BLOCK_SIZE) || (span % BLOCK_SIZE) ||
         base > capacity || span > capacity - base || logical > span ||
         size > span - logical || (!dst && size))
@@ -346,6 +354,7 @@ int falcon_nand_read(unsigned base, unsigned span, unsigned logical,
     u8 *out = dst;
     for (unsigned phys = base; size && phys < base + span; phys += BLOCK_SIZE) {
         bool bad;
+        last_page = phys / PAGE_SIZE;
         int rc = block_is_bad(phys / BLOCK_SIZE, &bad);
         if (rc)
             return rc;
@@ -358,7 +367,8 @@ int falcon_nand_read(unsigned base, unsigned span, unsigned logical,
         while (size && logical < BLOCK_SIZE) {
             unsigned col = logical % PAGE_SIZE;
             unsigned count = min(PAGE_SIZE - col, size);
-            rc = read_page((phys + logical) / PAGE_SIZE, col, out, count, true);
+            last_page = (phys + logical) / PAGE_SIZE;
+            rc = read_page(last_page, col, out, count, true);
             if (rc)
                 return rc;
             logical += count;
@@ -367,6 +377,7 @@ int falcon_nand_read(unsigned base, unsigned span, unsigned logical,
         }
         logical = 0;
     }
+    if (size) last_page = ~0U;
     return size ? NAND_RANGE : 0;
 }
 

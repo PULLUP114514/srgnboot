@@ -77,8 +77,19 @@ static void modify_fit(void *fit)
 	fdt32_st(sum, crc32(0, (Bytef *)image, len));
 }
 
+static int injected_error, reported_error;
+static unsigned fail_offset;
+
+void falcon_fit_error(unsigned base, unsigned offset, int error)
+{
+	assert(base == 0x140000 && offset == fail_offset);
+	reported_error = error;
+}
+
 int falcon_nand_read(unsigned base, unsigned span, unsigned offset, void *dst, unsigned size)
 {
+	if (injected_error && offset == fail_offset)
+		return injected_error;
 	assert(offset <= span && size <= span - offset);
 	const bool sbi = base == 0x40000;
 	assert(sbi || base == 0x140000);
@@ -160,6 +171,18 @@ int main(int argc, char **argv)
 	assert(argc == 2 && !chdir(argv[1]));
 	assert(mmap((void *)FALCON_SBI_ADDR, 64 << 20, PROT_READ | PROT_WRITE,
 		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == (void *)FALCON_SBI_ADDR);
+	for (fail_offset = 0; fail_offset <= 2048; fail_offset += 2048) {
+		int errors[] = {-5, -74};
+		for (unsigned i = 0; i < 2; ++i) {
+			struct falcon_boot_info invalid;
+			injected_error = errors[i];
+			reported_error = 0;
+			assert(falcon_load(false, &invalid) == (fail_offset ? -34 : -31));
+			assert(reported_error == injected_error);
+		}
+	}
+	injected_error = 0;
+	puts("FIT header and payload read errors reported with original offset and code");
 	TestChargeBoot();
 	check_nand((void *)FALCON_DTB_ADDR, 100);
 	capacity = 256U << 20;

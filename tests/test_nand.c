@@ -139,6 +139,9 @@ int main(void)
     assert((clk & 15) == 5 && (tcr & BIT(11)) && nand_linux_max_hz() == 100000000);
     status = 0x30;
     assert(falcon_nand_read(0, BLOCK_SIZE, 0, page, 1) == NAND_ECC);
+    assert(nand_read_page() == 0);
+    assert(falcon_nand_read(BLOCK_SIZE, BLOCK_SIZE, PAGE_SIZE * 7, page, 1) == NAND_ECC);
+    assert(nand_read_page() == PAGES_PER_BLOCK + 7);
     assert(!init(0xc2, 0x22, 0));
     assert(nand_good(BLOCK_SIZE) == 1 && column == 0x1800);
     assert(!nand_program(BLOCK_SIZE, page) && column == 0x1000);
