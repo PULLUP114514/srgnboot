@@ -17,9 +17,11 @@ static bool corrupt_tree, missing_mixer;
 static bool slow_spi, reserved_tail;
 static int panel_stops;
 static unsigned capacity = 128U << 20, limit = 100000000;
+static bool hyf2;
 
 unsigned nand_capacity(void) { return capacity; }
 unsigned nand_linux_max_hz(void) { return limit; }
+int nand_one_cycle_75mhz(void) { return hyf2; }
 
 static void check_nand(const void *dt, unsigned mhz)
 {
@@ -30,6 +32,8 @@ static void check_nand(const void *dt, unsigned mhz)
 	assert(reg && fdt32_ld(reg) == NAND_DATA_BASE);
 	assert(fdt32_ld(reg + 1) == capacity - NAND_DATA_BASE);
 	assert(fdt32_ld(fdt_getprop(dt, flash, "spi-max-frequency", NULL)) == mhz * 1000000U);
+	assert(!!fdt_getprop(dt, flash, "allwinner,spi-one-cycle-at-75mhz", NULL) ==
+	       (hyf2 && mhz == 75));
 }
 
 void epass_panel_stop(void)
@@ -159,7 +163,8 @@ int main(int argc, char **argv)
 	TestChargeBoot();
 	check_nand((void *)FALCON_DTB_ADDR, 100);
 	capacity = 256U << 20;
-	limit = 80000000;
+	limit = 75000000;
+	hyf2 = true;
 	identity = "platform=srgncity\r\nmodel=ArkEPassNext R0.6\nextracmd=example=1";
 	for (unsigned v = 0; v < 3; ++v) {
 		char field[] = "verbose=0\r\n";
@@ -176,7 +181,7 @@ int main(int argc, char **argv)
 	image_matches("fw_dynamic.bin", FALCON_SBI_ADDR);
 	image_matches("Image", FALCON_KERNEL_ADDR);
 	void *dt = (void *)FALCON_DTB_ADDR;
-	check_nand(dt, 80);
+	check_nand(dt, 75);
 	assert(DefaultBrightness(dt) == 5);
 	assert(!strcmp(fdt_getprop(dt, 0, "model", NULL), "ArkEPassNext R0.6"));
 	assert(!strcmp(fdt_getprop(dt, 0, "srgn,platform", NULL), "srgncity"));
@@ -187,7 +192,7 @@ int main(int argc, char **argv)
 	assert(args && strstr(args, "root=ubi0:rootfs") && strstr(args, " example=1"));
 	void *fast = falcon_fast_console_tree();
 	assert(fast && fast != dt && !fdt_check_full(fast, fdt_totalsize(fast)));
-	check_nand(fast, 80);
+	check_nand(fast, 75);
 	int fast_chosen = fdt_path_offset(fast, "/chosen");
 	const char *fast_args = fdt_getprop(fast, fast_chosen, "bootargs", NULL);
 	assert(strstr(fast_args, "console=ttyS3,500000n8") && strstr(fast_args, " example=1"));
@@ -239,10 +244,16 @@ int main(int argc, char **argv)
 	assert(!falcon_read_identity(identity) && falcon_load(true, &info) == -41);
 	corrupt_tree = false;
 	slow_spi = true;
-	limit = 80000000;
+	limit = 75000000;
 	assert(!falcon_read_identity(identity) && !falcon_load(false, &info));
 	check_nand(dt, 40);
 	slow_spi = false;
+	hyf2 = false;
+	assert(!falcon_read_identity(identity) && !falcon_load(false, &info));
+	check_nand(dt, 75);
+	limit = 80000000;
+	assert(!falcon_read_identity(identity) && !falcon_load(false, &info));
+	check_nand(dt, 80);
 	reserved_tail = true;
 	assert(!falcon_read_identity(identity) && falcon_load(false, &info) == -45);
 	reserved_tail = false;

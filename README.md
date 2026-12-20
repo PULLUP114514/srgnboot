@@ -55,8 +55,11 @@ make -j8 -C buildroot-next epass-bmc-firmware-rebuild
 | FORESEE | F35SQA001G | F35SQA002G | — |
 
 首级以 24 MHz 复位、识别并配置片内 ECC 和四线读取。Winbond 使用缓冲读取，首级保留
-50 MHz 上限。其余按表中频率上限对 PLL_PERIPH0 做向上取整的整数分频。例如父时钟
-600 MHz、上限 80 MHz 时取 8 分频，实际为 75 MHz。升频后复核 ID 和配置，失败时回到
+50 MHz 上限。其余按表中频率上限对 PLL_PERIPH0 做向上取整的整数分频。HYF2GQ4U
+（C9 52）上限 75 MHz，父时钟 600 MHz 时取 8 分频，四线读取延迟一周期采样。
+仅该型号在交接频率为 75 MHz 时添加 `allwinner,spi-one-cycle-at-75mhz` 到
+SPI1 的 flash@0 节点。其他器件即使分频后也为 75 MHz，仍按原采样规则工作。
+升频后复核 ID 和配置，失败时回到
 24 MHz 重试。复核只能发现部分通信故障，四线时序仍需用实际板卡做冷热启动和大块读写校验。
 
 [设备树交接](payload.c)在内存里收紧 Linux 的 `spi-max-frequency`，保留原树更低的上限。
@@ -64,7 +67,7 @@ make -j8 -C buildroot-next epass-bmc-firmware-rebuild
 Linux 还需自己的 SPI NAND 型号和 ECC/OOB 定义。使用
 [HYF2GQ4U](https://img.eecart.com/dev/file/part/spec/HYF2GQ4UAACAE-HeYangTek.pdf)
 时，配套 Buildroot 的 Linux 7.3.9 补丁 0060 提供 `C9 52` 支持。
-独立 FEL 擦除程序使用 `nand_capacity()` 向主机报告块数，每批解锁前重新核对。
+独立 FEL 擦除程序与首级共用 `nand.c` 的采样设置，使用 `nand_capacity()` 向主机报告块数，每批解锁前重新核对。
 
 ## 正常启动
 

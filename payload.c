@@ -278,6 +278,9 @@ static int fixup_nand(void *dtb)
 	    fdt32_ld(reg + 1) != (128U << 20) - NAND_DATA_BASE)
 		return -45;
 	fdt32_st(reg + 1, nand_capacity() - NAND_DATA_BASE);
+	if (nand_one_cycle_75mhz() && fdt32_ld(hz) == 75000000U &&
+	    fdt_setprop(dtb, flash, "allwinner,spi-one-cycle-at-75mhz", NULL, 0))
+		return -45;
 	return 0;
 }
 

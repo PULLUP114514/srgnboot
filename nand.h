@@ -7,6 +7,7 @@ int falcon_nand_init(void);
 const char *falcon_nand_model(void);
 unsigned nand_capacity(void);
 unsigned nand_linux_max_hz(void);
+int nand_one_cycle_75mhz(void);
 int falcon_nand_read(unsigned base, unsigned span, unsigned logical,
                      void *dst, unsigned size);
 

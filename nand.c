@@ -40,6 +40,7 @@
 #define WINBOND_BUFFER   BIT(3)
 #define ECC_11_CORRECTED BIT(0)
 #define PLANE_SELECT     BIT(1)
+#define ONE_CYCLE_75MHZ  BIT(2)
 #define PROBE_HZ         24000000U
 
 struct nand_chip {
@@ -63,7 +64,7 @@ static const struct nand_chip chips[] = {
     CHIP(W25N02KV, 256, 80, WINBOND_BUFFER, ECC_11_CORRECTED, 0xef, 0xaa, 0x22),
     CHIP(W25N04KV, 512, 80, WINBOND_BUFFER, ECC_11_CORRECTED, 0xef, 0xaa, 0x23),
     CHIP(HYF1GQ4UDACAE, 128, 80, QUAD_ENABLE, ECC_11_CORRECTED, 0xc9, 0x21),
-    CHIP(HYF2GQ4U, 256, 80, QUAD_ENABLE, ECC_11_CORRECTED, 0xc9, 0x52),
+    CHIP(HYF2GQ4U, 256, 75, QUAD_ENABLE, ECC_11_CORRECTED | ONE_CYCLE_75MHZ, 0xc9, 0x52),
     CHIP(GD5F1GQ4xA, 128, 50, QUAD_ENABLE, ECC_11_CORRECTED, 0xc8, 0xf1),
     CHIP(GD5F2GQ4xA, 256, 50, QUAD_ENABLE, ECC_11_CORRECTED, 0xc8, 0xf2),
     CHIP(GD5F4GQ4xA, 512, 50, QUAD_ENABLE, ECC_11_CORRECTED, 0xc8, 0xf4),
@@ -155,14 +156,15 @@ static int set_config(u8 value)
     return transaction(command, sizeof(command), NULL, 0, false);
 }
 
-static void set_spi_speed(unsigned clock, unsigned hz)
+static void set_spi_speed(unsigned clock, unsigned hz, unsigned flags)
 {
     clrbits_le32(SPI1_CLK, BIT(31));
     writel(clock, SPI1_CLK);
     setbits_le32(SPI1_CLK, BIT(31));
 
     tcr = BIT(8) | BIT(6) | BIT(2);
-    if (hz >= 80000000U)
+    /* HYF2GQ4U needs an extra half-cycle of setup time on quad reads. */
+    if (hz >= 80000000U || (hz == 75000000U && (flags & ONE_CYCLE_75MHZ)))
         tcr |= BIT(11);
     else if (hz <= 24000000U)
         tcr |= BIT(13);
@@ -182,6 +184,11 @@ unsigned nand_capacity(void)
 unsigned nand_linux_max_hz(void)
 {
     return linux_max_hz;
+}
+
+int nand_one_cycle_75mhz(void)
+{
+    return chip && (chip->flags & ONE_CYCLE_75MHZ);
 }
 
 static const struct nand_chip *identify(const u8 id[3])
@@ -246,7 +253,7 @@ int falcon_nand_init(void)
     if (readl_poll_timeout(FCR, value, !(value & FIFO_RESET), 2000))
         return NAND_TIMEOUT;
     /* Discard the TX echo; receive data starts in an empty FIFO. */
-    set_spi_speed(0, PROBE_HZ);
+    set_spi_speed(0, PROBE_HZ, 0);
 
     const u8 reset[] = {0xff};
     const struct nand_chip *found;
@@ -267,9 +274,9 @@ int falcon_nand_init(void)
     unsigned boot_hz = found->config == WINBOND_BUFFER ? min(50000000U, limit) : limit;
     unsigned div = DIV_ROUND_UP(parent, boot_hz);
     if (div <= 16 && parent / div > PROBE_HZ) {
-        set_spi_speed(BIT(24) | (div - 1), parent / div);
+        set_spi_speed(BIT(24) | (div - 1), parent / div, found->flags);
         if (check_chip(found)) {
-            set_spi_speed(0, PROBE_HZ);
+            set_spi_speed(0, PROBE_HZ, 0);
             if ((rc = check_chip(found)))
                 return rc;
             limit = PROBE_HZ;

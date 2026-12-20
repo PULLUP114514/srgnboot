@@ -118,6 +118,13 @@ int main(void)
         const struct nand_chip *c = &chips[i];
         assert(c->blocks <= MAX_BLOCKS && (c->id_len == 2 || c->id_len == 3));
         assert(!init(c->id[0], c->id[1], c->id[2]) && chip == c);
+        bool hyf2 = c->id[0] == 0xc9 && c->id[1] == 0x52;
+        assert(nand_one_cycle_75mhz() == hyf2);
+        if (hyf2 || c->max_mhz == 80) {
+            bool winbond = c->config == WINBOND_BUFFER;
+            assert((clk & 15) == (winbond ? 11 : 7));
+            assert((tcr & (BIT(11) | BIT(13) | BIT(15))) == (hyf2 ? BIT(11) : 0));
+        }
         assert(cfg == (ECC_ENABLE | c->config));
         unsigned end = nand_capacity(), last = end - BLOCK_SIZE;
         assert(nand_good(last) == 1 && !nand_erase(last) && row == last / PAGE_SIZE);
@@ -139,8 +146,8 @@ int main(void)
     assert(!init(0xef, 0xaa, 0x21) && cfg == 0x18 && (clk & 15) == 11);
     assert(!init(0xef, 0xaa, 0x23) && nand_capacity() == 512U << 20);
     assert(!init(0xc9, 0x52, 0xc9) && nand_capacity() == 256U << 20);
-    assert(cfg == 0x11 && nand_linux_max_hz() == 80000000 && (clk & 15) == 7);
-    assert(!(tcr & (BIT(11) | BIT(13))));
+    assert(cfg == 0x11 && nand_linux_max_hz() == 75000000 && (clk & 15) == 7);
+    assert((tcr & (BIT(11) | BIT(13) | BIT(15))) == BIT(11));
     status = 0x30;
     assert(!falcon_nand_read(0, BLOCK_SIZE, 0, page, 1));
     status = 0x20;
