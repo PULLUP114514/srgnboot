@@ -9,6 +9,8 @@
 static u8 storage[40 << 20], memory[8192];
 static bool corrupt;
 static unsigned erased, bad, unlocked, rootfs_good = 224;
+static unsigned capacity = 128U << 20, erase_next;
+static bool erase_test;
 static u64 ticks;
 
 #define R8(o) memory[o]
@@ -20,18 +22,38 @@ static u64 ticks;
 #define counter_ticks() (ticks += 24000)
 #undef writel
 #define writel(v,a) ((void)0)
+#define dfu_run simulated_dfu_run
 #include "../dfu.c"
+#undef dfu_run
 #include "../ota.c"
+
+int dfu_run(unsigned mode)
+{
+    assert(erase_test && mode == MAILBOX->flags);
+    return 0;
+}
 
 int nand_good(unsigned addr)
 {
-    assert(addr < 0x2740000);
+    if (erase_test) {
+        assert(addr < capacity);
+        return addr != bad;
+    }
+    assert(addr < NAND_DATA_BASE);
     return addr != bad && (addr < 0xb40000 || (addr - 0xb40000) / ERASE_BYTES < rootfs_good);
 }
 int nand_unlock(void) { ++unlocked; return 0; }
 int falcon_nand_init(void) { return 0; }
+unsigned nand_capacity(void) { return capacity; }
 int nand_erase(unsigned addr)
 {
+    if (erase_test) {
+        if (MAILBOX->flags == 1 && erase_next == bad)
+            erase_next += ERASE_BYTES;
+        assert(addr == erase_next && addr < capacity);
+        erase_next += ERASE_BYTES;
+        return 0;
+    }
     assert(addr != bad && addr < 0x2740000);
     memset(storage+addr, 0xff, ERASE_BYTES);
     ++erased;
@@ -180,5 +202,18 @@ int main(int argc, char **argv)
     assert(state == 2);
     setup((u8[]){0x21,0,0,0,0,0,0,0});
     assert(ep0_state == DETACH_IN);
+    erase_test = true;
+    memcpy(box->magic, "Mostima_", 8);
+    memcpy(box->ui, "UI", 2);
+    box->mode = 1;
+    for (capacity = 128U << 20; capacity <= 512U << 20; capacity *= 2) {
+        bad = capacity - 2 * ERASE_BYTES;
+        box->flags = 1;
+        erase_next = NAND_DATA_BASE;
+        assert(!maintenance_run(true) && erase_next == capacity);
+        box->flags = 2;
+        erase_next = 0;
+        assert(!maintenance_run(true) && erase_next == capacity);
+    }
     puts("NAND, DFU, OTA and readback checks passed");
 }

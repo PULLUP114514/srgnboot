@@ -227,7 +227,7 @@ static void read_sid(u32 sid[4])
         sid[i] = readl(SID_CHIP_ID + i * sizeof(sid[0]));
 }
 
-static bool start_display(unsigned dram_mib)
+static bool start_display(unsigned dram_mib, bool live)
 {
     const uintptr_t egon = 0x20000;
     u32 *palette = (void *)LOGO_PALETTE_ADDR;
@@ -252,7 +252,9 @@ static bool start_display(unsigned dram_mib)
     falcon_payload_mark(source == LOGO_CUSTOM ? "logo-custom-c8" :
                         source == LOGO_BAD ? "logo-bad-bios-c8" : "logo-bios-c8");
     cache_publish();
-    if (!epass_panel_start_c8(LOGO_FB_ADDR, palette, falcon_prefetch_kernel)) {
+    if (live && ChargeHandoff(LOGO_FB_ADDR, palette)) {
+        falcon_prefetch_kernel();
+    } else if (!epass_panel_start_c8(LOGO_FB_ADDR, palette, falcon_prefetch_kernel)) {
         log_active = false;
         falcon_payload_mark("panel-failed");
         return false;
@@ -315,7 +317,7 @@ void falcon_main(u64 start, unsigned entry_mode)
     int rc = falcon_read_identity(srgn_bootinfo);
     if (rc)
         falcon_fail("bootinfo-failed", rc);
-    bool charging = FalconSelectChargeBoot(bmc_boot);
+    bool charging = FalconSelectChargeBoot(bmc_boot), live = false;
     if (charging) {
         /* FEL can leave the core on the 24 MHz oscillator. Use the already
          * locked PERIPH0 / 2 for rendering in that case only. */
@@ -326,7 +328,7 @@ void falcon_main(u64 start, unsigned entry_mode)
         ulong status;
         __asm__ volatile("csrrs %0, mstatus, %1\ncsrw 0x003, zero"
                          : "=r"(status) : "r"(3UL << 13) : "memory");
-        bool irqDrained = RunChargeMode();
+        bool irqDrained = RunChargeMode(&live);
         __asm__ volatile("csrw mstatus, %0" :: "r"(status) : "memory");
         if (!(clock & (7u << 24)))
             writel(clock, CCU_BASE + 0xd00);
@@ -343,7 +345,7 @@ void falcon_main(u64 start, unsigned entry_mode)
         falcon_fail("nand-init-failed", rc);
     }
     falcon_payload_mark("nand-quad");
-    display_ready = start_display(dram_mib);
+    display_ready = start_display(dram_mib, live);
     if (bmc_boot) {
         /* Retry the charge handoff in this SPL. Do not start touch updates
          * or Linux under an unconfirmed charge power-off deadline. */

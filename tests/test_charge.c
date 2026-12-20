@@ -28,8 +28,8 @@ static u32 *PlicRegister(uintptr_t addr)
 
 static u32 ReadPlic(uintptr_t addr)
 {
-    assert(!front);
     if (addr == 0x1000100c) return pending;
+    assert(!front);
     if (addr != 0x10200004) return *PlicRegister(addr);
     for (unsigned i = 0; i < 6; ++i)
         assert(plic.enable[i] == (i == 3 ? BIT(10) : 0));
@@ -158,25 +158,34 @@ void ChargeDone(void)
     if (scenario != EpochUnavailable) longjmp(cut, 1);
 }
 
-static void Check(enum Scenario mode, u64 expected, bool boot)
+static void CheckPanel(enum Scenario mode, u64 expected, bool boot, bool lcd)
 {
     scenario = mode;
-    SetupPlic(Normal, true);
+    SetupPlic(Normal, lcd);
     ms = 100;
     draws = starts = stops = flips = samples = publishes = front = drawn = 0;
     if (setjmp(cut)) {
         assert(!boot && stops == (mode != NoPanel));
     } else {
-        assert(RunChargeMode());
-        assert(boot && !front && stops == (mode != HoldWithoutPanel));
+        bool live = false;
+        assert(RunChargeMode(&live));
+        assert(boot && live == !!front && live == (!lcd && mode != HoldWithoutPanel));
+        assert(stops == (lcd && mode != HoldWithoutPanel));
     }
     assert(!memcmp(&plic, &original, sizeof(plic)));
-    assert(boot ? (completions == 1 && pending == BIT(11)) : !writes);
+    assert(boot && lcd ? (completions == 1 && pending == BIT(11)) : !writes);
     assert(ms >= expected && ms < expected + 50);
     assert(samples && starts && (mode == NoPanel || mode == HoldWithoutPanel || starts == 1));
     if (mode == Unknown) assert(first == 2350);
     if (mode == FullBattery || mode == Idle || mode == Unknown) assert(draws == 1);
     if (mode == Renew) assert(samples > 120 && flips > 800);
+}
+
+static void Check(enum Scenario mode, u64 expected, bool boot)
+{
+    CheckPanel(mode, expected, boot, true);
+    if (boot && (mode == Hold || mode == HoldWithoutPanel))
+        CheckPanel(mode, expected, boot, false);
 }
 
 static void CheckDrain(enum Reply mode, bool lcd, bool success, unsigned reads, unsigned acks)

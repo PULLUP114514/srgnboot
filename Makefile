@@ -41,6 +41,9 @@ LATE = nand.c boot_logo.c $(RECOVERY)/display.c maintenance.c charge.c $(OUT_DIR
 SOURCES := $(filter-out $(LATE),$(SOURCES)) $(OUT_DIR)/late.o
 # In Z_SOLO mode on LP64, zlib otherwise uses 64-bit entries for the CRC32 table.
 BOOT_CPPFLAGS += -DSRGNBOOT_PACKED -DZ_U4=unsigned
+# Optimize the SRAM bootstrap across translation units. Keep the relocatable
+# DDR payload separate so packed.ld still places every late section in DDR.
+SRAM_CFLAGS = -flto=auto
 LINK_SCRIPT = packed.ld
 PACK_DATA = --payload $(OUT_DIR)/payload.bin
 # Only the renderer needs the C906 FPU. Keep the boot ABI and avoid libc/libm.
@@ -64,7 +67,7 @@ $(OUT_DIR)/touch-meta.h: $(TOUCH_IMAGE) touch-meta.py | $(OUT_DIR)
 	$(PYTHON) touch-meta.py $< $@
 
 $(OUT_DIR)/srgnboot.elf: $(OUT_DIR)/touch-meta.h $(SOURCES) $(HEADERS) $(OUT_DIR)/handoff.dtbo $(LINK_SCRIPT) Makefile
-	$(CC) $(CFLAGS) -I$(OUT_DIR) $(BOOT_CPPFLAGS) $(EXTRA_CPPFLAGS) -Wa,-I,$(OUT_DIR) $(LDFLAGS) \
+	$(CC) $(CFLAGS) $(SRAM_CFLAGS) -I$(OUT_DIR) $(BOOT_CPPFLAGS) $(EXTRA_CPPFLAGS) -Wa,-I,$(OUT_DIR) $(LDFLAGS) \
 		-Wl,--defsym=__logo_max=65536,-T,$(LINK_SCRIPT),-Map,$(OUT_DIR)/srgnboot.map -o $@ $(SOURCES)
 	$(SIZE) $@
 
@@ -80,6 +83,8 @@ test: all
 	$(OUT_DIR)/test-animation
 	$(HOSTCC) $(TEST_CFLAGS) -o $(OUT_DIR)/test-charge tests/test_charge.c
 	$(OUT_DIR)/test-charge
+	$(HOSTCC) $(TEST_CFLAGS) -O2 -Wno-sign-compare -o $(OUT_DIR)/test-charge-display tests/test_charge_display.c
+	$(OUT_DIR)/test-charge-display
 	$(HOSTCC) $(TEST_CFLAGS) -ffunction-sections -fdata-sections $(TEST_LDFLAGS) -Wl,--gc-sections \
 		-o $(OUT_DIR)/test-logo tests/test_logo.c boot_logo.c payload.c gunzip.c -lfdt -lz
 	$(OUT_DIR)/test-logo $(OUT_DIR)/srgnboot.bin
@@ -90,6 +95,8 @@ test: all
 	$(OUT_DIR)/test-touch $(TOUCH_IMAGE)
 	$(HOSTCC) $(TEST_CFLAGS) -o $(OUT_DIR)/test-touch-i2c tests/test_touch_i2c.c
 	$(OUT_DIR)/test-touch-i2c
+	$(HOSTCC) $(TEST_CFLAGS) -o $(OUT_DIR)/test-nand tests/test_nand.c
+	$(OUT_DIR)/test-nand
 	$(HOSTCC) $(TEST_CFLAGS) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-flash tests/test_flash.c flash.c sha256.c -lfdt -lz
 	$(OUT_DIR)/test-flash $(IMAGES_DIR)/opensbi.itb
 	OUT_DIR="$(OUT_DIR)" HOST_DIR="$(HOST_DIR)" IMAGES_DIR="$(IMAGES_DIR)" $(PYTHON) tests/test_maintenance.py
@@ -106,4 +113,4 @@ $(OUT_DIR)/preview.mp4: tests/preview.c animation.c animation.h | $(OUT_DIR)
 
 clean:
 	$(RM) $(addprefix $(OUT_DIR)/,payload.bin late.o animation.o handoff.dtbo touch-meta.h srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
-		preview preview.mp4 test-animation test-charge test-payload test-touch test-touch-i2c test-logo test-flash)
+		preview preview.mp4 test-animation test-charge test-charge-display test-payload test-touch test-touch-i2c test-logo test-nand test-flash)

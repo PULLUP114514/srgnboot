@@ -22,18 +22,20 @@ static u64 NowMs(void)
     return counter_ticks() / 24000;
 }
 
-/* D1s LCD0 is PLIC source 106. WaitForScan can leave a request latched
+/* D1s LCD0 is PLIC source 106. An earlier scan can leave a request latched
  * even after panel shutdown has cleared GINT0. The hart's IRQs stay masked. */
+enum { Lcd = 106, Bank = Lcd / 32, Plic = 0x10000000, LcdPending = Plic + 0x1000 + 4 * Bank };
+
 static bool DrainChargeTcon(void)
 {
-    enum { Lcd = 106, LastSource = 175, Words = LastSource / 32 + 1, Bank = Lcd / 32 };
+    enum { LastSource = 175, Words = LastSource / 32 + 1 };
     const u32 bit = BIT(Lcd % 32);
-    const uintptr_t plic = 0x10000000, priority = plic + 4 * Lcd;
-    const uintptr_t pending = plic + 0x1000 + 4 * Bank, mie = plic + 0x2000;
-    const uintptr_t threshold = plic + 0x200000, claim = threshold + 4;
+    const uintptr_t priority = Plic + 4 * Lcd;
+    const uintptr_t mie = Plic + 0x2000;
+    const uintptr_t threshold = Plic + 0x200000, claim = threshold + 4;
     u32 saved[Words];
 
-    if (!(readl(pending) & bit))
+    if (!(readl(LcdPending) & bit))
         return true;
 
     /* Claim is destructive. Isolate LCD0 in hart 0's M-mode context first. */
@@ -51,7 +53,7 @@ static bool DrainChargeTcon(void)
     bool unexpected = false;
     for (unsigned i = 0; i < 16; ++i) {
         udelay(1);
-        if (!(readl(pending) & bit))
+        if (!(readl(LcdPending) & bit))
             break;
         u32 irq = readl(claim);
         if (irq == Lcd)
@@ -66,11 +68,11 @@ static bool DrainChargeTcon(void)
     writel(oldPriority, priority);
     for (unsigned i = 0; i < Words; ++i)
         writel(saved[i], mie + 4 * i);
-    return !unexpected && !(readl(pending) & bit);
+    return !unexpected && !(readl(LcdPending) & bit);
 }
 
 /* Only a confirmed long press returns. False means the IRQ did not drain. */
-bool RunChargeMode(void)
+bool RunChargeMode(bool *live)
 {
     ChargeInitPins();
     u64 start = NowMs(), deadline = start + 4000;
@@ -94,10 +96,13 @@ bool RunChargeMode(void)
                 deadline = now + VisibleMs;
         }
         if (held && raw && now - pressedAt >= HoldMs) {
-            /* Stop XRGB DMA before the normal boot path sets up C8 from scratch. */
+            /* Polling TRI_FINISH with IRQ delivery masked normally leaves the
+             * link ready for C8 handoff. Stop it before claiming a stale LCD0. */
+            *live = lit && !(readl(LcdPending) & BIT(Lcd % 32));
+            if (*live)
+                return true;
             if (lit)
                 epass_panel_stop();
-            /* An earlier stop or a failed first scan may also have raised LCD0. */
             return DrainChargeTcon();
         }
 

@@ -8,6 +8,6 @@ int falcon_report_boot_screen(bool lit);
 int falcon_fast_uart(void);
 bool ChargeSample(unsigned *flags, unsigned *percent);
 void ChargeDone(void);
-bool RunChargeMode(void);
+bool RunChargeMode(bool *live);
 int maintenance_run(bool usb);
 void maintenance_finish(unsigned flags);

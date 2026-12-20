@@ -24,7 +24,7 @@ make -j8 -C packages/srgnboot CROSS_COMPILE=riscv64-linux-gnu- DTC=dtc \
 
 DDR、显示和 CH32 编程的共用源码位于 [boot-common](boot-common/)。
 在已有完整发布镜像的工作树中，`make -j8 -C packages/srgnboot test` 可运行 eGON /
-C8 Logo 边界、充电动画与按键、FIT 装载、触控固件、GPIO I²C 及维护协议测试。
+C8 Logo 边界、充电动画与按键、SPI NAND 模拟、FIT 装载、触控固件、GPIO I²C 及维护协议测试。
 `make -j8 -C packages/srgnboot preview` 使用主机编译器和 FFmpeg 从
 [animation.c](animation.c) 生成十秒预览 `build/preview.mp4`。
 
@@ -39,6 +39,35 @@ make -j8 -C buildroot-next epass-bmc-firmware-rebuild
 ```
 
 发布入口使用 `buildroot-next/output/images/srgnboot.bin`。
+
+## SPI1 NAND
+
+[型号表](nand.c)按 READ ID 匹配 3.3 V、2 KiB 页、每块 64 页、单目标的器件。
+型号后缀和 ID 都要核对。未知 ID 会停止初始化，不能仅按厂商或容量套用配置。
+
+| 厂商 | 128 MiB | 256 MiB | 512 MiB |
+| --- | --- | --- | --- |
+| Macronix | MX35LF1GE4AB | MX35LF2GE4AB、MX35LF2GE4AD | — |
+| Winbond | W25N01GV、W25N01KV | W25N02KV | W25N04KV |
+| HeYangTek | HYF1GQ4UDACAE | HYF2GQ4UAACAE、HYF2GQ4UADCAE（共用 C9 52） | — |
+| GigaDevice | GD5F1GQ4xA、GD5F1GQ4UExxG、GD5F1GQ5UExxG | GD5F2GQ4xA、GD5F2GQ4UExxG、GD5F2GQ5UExxG | GD5F4GQ4xA |
+| XTX | XT26G01A | XT26G02A | — |
+| FORESEE | F35SQA001G | F35SQA002G | — |
+
+首级以 24 MHz 复位、识别并配置片内 ECC 和四线读取。Winbond 使用缓冲读取，首级保留
+50 MHz 上限。其余按表中频率上限对 PLL_PERIPH0 做向上取整的整数分频。HYF2GQ4U
+（C9 52）上限 75 MHz，父时钟 600 MHz 时取 8 分频，四线读取延迟一周期采样。
+仅该型号在交接频率为 75 MHz 时添加 `allwinner,spi-one-cycle-at-75mhz` 到
+SPI1 的 flash@0 节点。其他器件即使分频后也为 75 MHz，仍按原采样规则工作。
+升频后复核 ID 和配置，失败时回到
+24 MHz 重试。复核只能发现部分通信故障，四线时序仍需用实际板卡做冷热启动和大块读写校验。
+
+[设备树交接](payload.c)在内存里收紧 Linux 的 `spi-max-frequency`，保留原树更低的上限。
+降频回退时 Linux 也限到 24 MHz。仅扩展末尾的标准 `data` 分区，系统镜像和偏移保持一致。
+Linux 还需自己的 SPI NAND 型号和 ECC/OOB 定义。使用
+[HYF2GQ4U](https://img.eecart.com/dev/file/part/spec/HYF2GQ4UAACAE-HeYangTek.pdf)
+时，配套 Buildroot 的 Linux 7.3.9 补丁 0060 提供 `C9 52` 支持。
+独立 FEL 擦除程序与首级共用 `nand.c` 的采样设置，使用 `nand_capacity()` 向主机报告块数，每批解锁前重新核对。
 
 ## 正常启动
 
@@ -75,8 +104,10 @@ SPI0 GET 携带 `CHRG` 心跳，保留触控取固件和 UART 协商所需的未
 亮屏短按松手重计 10 秒。超时或持续放电 2.5 秒后关屏，停止心跳，通过普通 GET
 取得本轮 epoch，再发 `CHARGE_DONE`（op 9）。BMC 直接安排断电，保留启动失败计数。
 发出请求后即使应答丢失，首级也只在同一 epoch 重试，避免断电期间启动 Linux。
-长按 PG7 满 1.5 秒后，首级关闭充电背光和 XRGB 扫描，清零 TCON 的 GINT0。
-若 PLIC 仍挂起 LCD0 中断（106），首级在 hart 0 的 M 模式下临时只使能该路，
+扫描等待只轮询 TRI_FINISH 状态位，不使能 TCON 中断。长按 PG7 满 1.5 秒后，
+若正在显示且没有 LCD0 挂起请求，保持 DSI 连接，在关闭背光期间从 XRGB 切到 C8。
+交接超时或充电时未点屏会按普通启动流程初始化面板。
+若 PLIC 仍挂起 LCD0 中断（106），首级先停止扫描，再在 hart 0 的 M 模式下临时只使能该路，
 读取 claim 并写回 106 完成应答，随后恢复使能位、优先级和阈值。
 若重试 16 次后中断仍挂起或收到意外的中断号，
 首级向 BMC 报告开机画面不可用，输出 `FALCON charge-tcon-irq` 并停止本次引导。
@@ -149,6 +180,7 @@ UART3 继续输出 `FALCON backlight` 和 `FALCON opensbi`，时间单位是自�
 ## 单镜像维护
 
 [链接脚本](packed.ld) 将 DDR 初始化、解压器和首级入口留在 SRAM。
+普通首级只在最终链接 SRAM 代码时启用 GCC LTO，DDR 代码仍单独生成可重定位目标文件。
 [打包器](boot-common/recovery/egon.py) 把其余代码和数据压缩到同一份 56 KiB
 eGON 首级内，DDR 就绪后展开到 `0x43000000`。BootROM 一次读入首级和
 最多 64 KiB 自定义 Logo，栈独占顶部 8 KiB。

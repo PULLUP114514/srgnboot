@@ -248,6 +248,42 @@ static int prepare_board_tree(bool boot_display)
 	return 0;
 }
 
+static int fixup_nand(void *dtb)
+{
+	int flash = fdt_path_offset(dtb, "/soc/spi@4026000/flash@0");
+	int len;
+	unsigned limit = nand_linux_max_hz();
+	fdt32_t *hz = fdt_getprop_w(dtb, flash, "spi-max-frequency", &len);
+	if (!hz || len != 4 || !fdt32_ld(hz) || !limit)
+		return -45;
+	fdt32_st(hz, min(fdt32_ld(hz), limit));
+
+	/* DT node order need not match physical address order. */
+	int parts = fdt_subnode_offset(dtb, flash, "partitions");
+	int data = fdt_subnode_offset(dtb, parts, "partition@2740000");
+	const char *label = fdt_getprop(dtb, data, "label", &len);
+	if (!label || len != 5 || memcmp(label, "data", 5))
+		return -45;
+	int part;
+	fdt_for_each_subnode(part, dtb, parts) {
+		if (part == data)
+			continue;
+		const fdt32_t *r = fdt_getprop(dtb, part, "reg", &len);
+		if (!r || len != 8 || fdt32_ld(r) >= NAND_DATA_BASE ||
+		    fdt32_ld(r + 1) > NAND_DATA_BASE - fdt32_ld(r))
+			return -45;
+	}
+	fdt32_t *reg = fdt_getprop_w(dtb, data, "reg", &len);
+	if (!reg || len != 8 || fdt32_ld(reg) != NAND_DATA_BASE ||
+	    fdt32_ld(reg + 1) != (128U << 20) - NAND_DATA_BASE)
+		return -45;
+	fdt32_st(reg + 1, nand_capacity() - NAND_DATA_BASE);
+	if (nand_one_cycle_75mhz() && fdt32_ld(hz) == 75000000U &&
+	    fdt_setprop(dtb, flash, "allwinner,spi-one-cycle-at-75mhz", NULL, 0))
+		return -45;
+	return 0;
+}
+
 static int load_dtb(bool *boot_display)
 {
 	int rc = read_fit(BOOT_BASE, BOOT_SPAN, 0, KERNEL_OFFSET);
@@ -264,7 +300,7 @@ static int load_dtb(bool *boot_display)
 	if (rc)
 		return rc;
 	void *dtb = (void *)FALCON_DTB_ADDR;
-	if (fdt_setprop_string(dtb, 0, "model", board.model))
+	if (fixup_nand(dtb) || fdt_setprop_string(dtb, 0, "model", board.model))
 		return -45;
 	int chosen = fdt_path_offset(dtb, "/chosen");
 	if (*board.bootinfo && fdt_setprop_string(dtb, chosen, "srgn,bootinfo", board.bootinfo))

@@ -926,7 +926,8 @@ static bool WaitForScan(void)
 {
     void *irq = D1_TCON_LCD0_BASE + TCON_GINT0;
     u32 status;
-    writel(BIT(27), irq);
+    /* TRI_FINISH latches with IRQ delivery masked. Never pend LCD0 in the PLIC. */
+    writel(0, irq);
     int timeout = readl_poll_timeout(irq, status, status & BIT(11), 40000);
     writel(0, irq);
     return !timeout;
@@ -955,7 +956,9 @@ static bool panel_start(uintptr_t framebuffer, const u32 *palette, void (*sleep_
     if (splash_clocks_on(&panel))
         return false;
     splash_pinmux(&panel);
-    splash_mixer_setup(&panel, framebuffer, format);
+    /* Bring up the link at the same scanout bandwidth as the boot screen. */
+    splash_mixer_setup(&panel, framebuffer,
+                       format == MIXER_FBFMT_XRGB8888 ? MIXER_FBFMT_C8 : format);
     splash_tcon_setup(&panel);
     splash_dsi_setup(&panel);
     splash_dphy_on(&panel);
@@ -973,9 +976,17 @@ static bool panel_start(uintptr_t framebuffer, const u32 *palette, void (*sleep_
         /* The first frame with the completed CLUT must reach the panel before PWM. */
         mdelay(DIV_ROUND_UP(panel.htotal * panel.vtotal, panel.pclk_khz));
     }
-    if (format == MIXER_FBFMT_XRGB8888 && !WaitForScan()) {
-        epass_panel_stop();
-        return false;
+    if (format == MIXER_FBFMT_XRGB8888) {
+        if (!WaitForScan()) {
+            epass_panel_stop();
+            return false;
+        }
+        SetUiBuffer(framebuffer, format);
+        writel(1, D1_MIXER0_BASE + MIXER_GLOBAL_DBUFF);
+        if (!WaitForScan()) {
+            epass_panel_stop();
+            return false;
+        }
     }
     splash_backlight_on(&panel);
     return true;
@@ -996,6 +1007,25 @@ bool epass_panel_start_c8(uintptr_t framebuffer, const u32 palette[256],
 bool ChargeStart(uintptr_t fb)
 {
     return panel_start(fb, NULL, NULL, MIXER_FBFMT_XRGB8888);
+}
+
+bool ChargeHandoff(uintptr_t fb, const u32 palette[256])
+{
+    /* Keep DSI and the panel streaming. Hide the palette change behind PWM off. */
+    clrbits_le32(D1_PWM_BASE + PWM_ENABLE, BIT(5));
+    pio_set_output(6, 4, 0);
+    if (!WaitForScan()) goto fail;
+    SetUiBuffer(fb, MIXER_FBFMT_C8);
+    writel(1, D1_MIXER0_BASE + MIXER_GLOBAL_DBUFF);
+    if (!WaitForScan()) goto fail;
+    upload_ui_palette(palette);
+    if (!WaitForScan()) goto fail;
+    setbits_le32(D1_PWM_BASE + PWM_ENABLE, BIT(5));
+    pio_set_func(6, 4, PIN_FUNC_PWM5);
+    return true;
+fail:
+    epass_panel_stop();
+    return false;
 }
 
 bool ChargeFlip(uintptr_t fb)
