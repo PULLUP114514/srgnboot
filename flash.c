@@ -14,6 +14,13 @@ const struct partition parts[6] = {
     [5] = {"verify", 0, 32 << 20},
 };
 
+/* srgncity rootfs: one 24 MiB dynamic volume, 2 KiB EC and VID pages.
+ * Linux UBI also reserves two layout blocks, one each for WL and EBA,
+ * and two one-LEB fastmaps (CONFIG_MTD_UBI_FASTMAP, no pool reservation).
+ * The on-wire image may omit most of the volume's unused logical blocks. */
+#define ROOTFS_LEB (ERASE_BYTES - 4096u)
+#define ROOTFS_PEBS (((24u << 20) + ROOTFS_LEB - 1) / ROOTFS_LEB + 2 + 1 + 1 + 2)
+
 #define BUFFER ((u8 *)0x40800000UL)
 #define READBACK ((u8 *)0x40900000UL)
 static unsigned target, total, received, durable, offset, last;
@@ -41,15 +48,18 @@ int flash_begin(unsigned id, unsigned size)
     show(0);
     if (id == 5)
         return 0;
+    unsigned needed = size;
+    if (id == 2 && needed < ROOTFS_PEBS * ERASE_BYTES)
+        needed = ROOTFS_PEBS * ERASE_BYTES;
     unsigned space = 0;
-    for (unsigned i = offset; i < offset + part->size && space < size; i += ERASE_BYTES) {
+    for (unsigned i = offset; i < offset + part->size && space < needed; i += ERASE_BYTES) {
         int good = nand_good(i);
         if (good < 0)
             return -EIO;
         if (good)
             space += ERASE_BYTES;
     }
-    if (space < size)
+    if (space < needed)
         return -ENOSPC;
     return nand_unlock() ? -EIO : 0;
 }

@@ -8,7 +8,7 @@
 
 static u8 storage[40 << 20], memory[8192];
 static bool corrupt;
-static unsigned erased, bad;
+static unsigned erased, bad, unlocked, rootfs_good = 224;
 static u64 ticks;
 
 #define R8(o) memory[o]
@@ -23,8 +23,12 @@ static u64 ticks;
 #include "../dfu.c"
 #include "../ota.c"
 
-int nand_good(unsigned addr) { return addr != bad; }
-int nand_unlock(void) { return 0; }
+int nand_good(unsigned addr)
+{
+    assert(addr < 0x2740000);
+    return addr != bad && (addr < 0xb40000 || (addr - 0xb40000) / ERASE_BYTES < rootfs_good);
+}
+int nand_unlock(void) { ++unlocked; return 0; }
 int falcon_nand_init(void) { return 0; }
 int nand_erase(unsigned addr)
 {
@@ -120,6 +124,15 @@ int main(int argc, char **argv)
     image[0] ^= 1;
     assert(!flash_begin(3,n) && !flash_data(image,n) && flash_end() == -EBADMSG && erased == before);
     assert(flash_begin(4,1) && flash_begin(2,1) && flash_begin(1,(10<<20)+1));
+    /* The build uses a 199-LEB rootfs, even when just 149 PEBs are sent. */
+    for (rootfs_good = 148; rootfs_good <= 205; ++rootfs_good) {
+        unsigned calls = unlocked;
+        int rc = flash_begin(2, 149 * ERASE_BYTES);
+        assert(rc == (rootfs_good < 205 ? -ENOSPC : 0));
+        assert(unlocked == calls + (rc == 0) && erased == before);
+    }
+    assert(flash_begin(2, 207 * ERASE_BYTES) == -ENOSPC && erased == before);
+    rootfs_good = 224;
     bad = 0xb40000;
     assert(flash_begin(2,28<<20) == -ENOSPC && erased == before);
     assert(!flash_begin(2,ERASE_BYTES) && !flash_data(image,ERASE_BYTES) && !flash_end());
