@@ -92,6 +92,8 @@ test: all
 	$(OUT_DIR)/test-touch $(TOUCH_IMAGE)
 	$(HOSTCC) $(TEST_CFLAGS) -o $(OUT_DIR)/test-touch-i2c tests/test_touch_i2c.c
 	$(OUT_DIR)/test-touch-i2c
+	$(HOSTCC) $(TEST_CFLAGS) -o $(OUT_DIR)/test-nand tests/test_nand.c
+	$(OUT_DIR)/test-nand
 	$(HOSTCC) $(TEST_CFLAGS) $(TEST_LDFLAGS) -o $(OUT_DIR)/test-flash tests/test_flash.c flash.c sha256.c -lfdt -lz
 	$(OUT_DIR)/test-flash $(IMAGES_DIR)/opensbi.itb
 	OUT_DIR="$(OUT_DIR)" HOST_DIR="$(HOST_DIR)" IMAGES_DIR="$(IMAGES_DIR)" $(PYTHON) tests/test_maintenance.py
@@ -108,4 +110,4 @@ $(OUT_DIR)/preview.mp4: tests/preview.c animation.c animation.h | $(OUT_DIR)
 
 clean:
 	$(RM) $(addprefix $(OUT_DIR)/,payload.bin late.o animation.o handoff.dtbo touch-meta.h srgnboot.bin srgnboot.raw srgnboot.elf srgnboot.map \
-		preview preview.mp4 test-animation test-charge test-charge-display test-payload test-touch test-touch-i2c test-logo test-flash)
+		preview preview.mp4 test-animation test-charge test-charge-display test-payload test-touch test-touch-i2c test-logo test-nand test-flash)

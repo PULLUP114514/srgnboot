@@ -14,14 +14,30 @@
 static const char *identity;
 static bool corrupt_sbi;
 static bool corrupt_tree, missing_mixer;
+static bool slow_spi, reserved_tail;
 static int panel_stops;
+static unsigned capacity = 128U << 20, limit = 100000000;
+
+unsigned nand_capacity(void) { return capacity; }
+unsigned nand_linux_max_hz(void) { return limit; }
+
+static void check_nand(const void *dt, unsigned mhz)
+{
+	int flash = fdt_path_offset(dt, "/soc/spi@4026000/flash@0");
+	int parts = fdt_subnode_offset(dt, flash, "partitions");
+	int data = fdt_subnode_offset(dt, parts, "partition@2740000");
+	const fdt32_t *reg = fdt_getprop(dt, data, "reg", NULL);
+	assert(reg && fdt32_ld(reg) == NAND_DATA_BASE);
+	assert(fdt32_ld(reg + 1) == capacity - NAND_DATA_BASE);
+	assert(fdt32_ld(fdt_getprop(dt, flash, "spi-max-frequency", NULL)) == mhz * 1000000U);
+}
 
 void epass_panel_stop(void)
 {
 	++panel_stops;
 }
 
-static void damage_display_fit(void *fit)
+static void modify_fit(void *fit)
 {
 	int len;
 	int node = fdt_path_offset(fit, "/images/fdt-srgncity");
@@ -31,13 +47,24 @@ static void damage_display_fit(void *fit)
 		image[0] ^= 1;
 		return;
 	}
-	/* Keep a valid DTB with a different mixer path. The screen can initialize
-	 * but the firmware's direct IOVA mapping cannot be handed to Linux. */
 	void *dt = malloc(len);
 	assert(dt);
 	memcpy(dt, image, len);
-	int mixer = fdt_path_offset(dt, "/soc/mixer@5100000");
-	assert(mixer >= 0 && !fdt_set_name(dt, mixer, "other@5100000"));
+	if (missing_mixer) {
+		/* The screen can initialize but the firmware's direct IOVA
+		 * mapping cannot be handed to Linux. */
+		int mixer = fdt_path_offset(dt, "/soc/mixer@5100000");
+		assert(mixer >= 0 && !fdt_set_name(dt, mixer, "other@5100000"));
+	}
+	int flash = fdt_path_offset(dt, "/soc/spi@4026000/flash@0");
+	if (slow_spi)
+		assert(!fdt_setprop_inplace_u32(dt, flash, "spi-max-frequency", 40000000));
+	if (reserved_tail) {
+		int parts = fdt_subnode_offset(dt, flash, "partitions");
+		int first = fdt_first_subnode(dt, parts);
+		fdt32_t reg[] = { cpu_to_fdt32(128U << 20), cpu_to_fdt32(0x40000) };
+		assert(!fdt_setprop_inplace(dt, first, "reg", reg, sizeof(reg)));
+	}
 	memcpy(image, dt, len);
 	free(dt);
 	int hash = fdt_subnode_offset(fit, node, "hash");
@@ -57,8 +84,8 @@ int falcon_nand_read(unsigned base, unsigned span, unsigned offset, void *dst, u
 	assert(!fseek(f, kernel ? offset - 0x100000 : offset, SEEK_SET));
 	assert(fread(dst, 1, size, f) == size);
 	assert(!fclose(f));
-	if (!sbi && !kernel && offset == 2048 && (corrupt_tree || missing_mixer))
-		damage_display_fit((char *)dst - offset);
+	if (!sbi && !kernel && offset == 2048 && (corrupt_tree || missing_mixer || slow_spi || reserved_tail))
+		modify_fit((char *)dst - offset);
 	if (sbi && corrupt_sbi && offset == 2048)
 		((unsigned char *)dst)[0] ^= 1;
 	return 0;
@@ -130,6 +157,9 @@ int main(int argc, char **argv)
 	assert(mmap((void *)FALCON_SBI_ADDR, 64 << 20, PROT_READ | PROT_WRITE,
 		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) == (void *)FALCON_SBI_ADDR);
 	TestChargeBoot();
+	check_nand((void *)FALCON_DTB_ADDR, 100);
+	capacity = 256U << 20;
+	limit = 80000000;
 	identity = "platform=srgncity\r\nmodel=ArkEPassNext R0.6\nextracmd=example=1";
 	for (unsigned v = 0; v < 3; ++v) {
 		char field[] = "verbose=0\r\n";
@@ -146,6 +176,7 @@ int main(int argc, char **argv)
 	image_matches("fw_dynamic.bin", FALCON_SBI_ADDR);
 	image_matches("Image", FALCON_KERNEL_ADDR);
 	void *dt = (void *)FALCON_DTB_ADDR;
+	check_nand(dt, 80);
 	assert(DefaultBrightness(dt) == 5);
 	assert(!strcmp(fdt_getprop(dt, 0, "model", NULL), "ArkEPassNext R0.6"));
 	assert(!strcmp(fdt_getprop(dt, 0, "srgn,platform", NULL), "srgncity"));
@@ -156,6 +187,7 @@ int main(int argc, char **argv)
 	assert(args && strstr(args, "root=ubi0:rootfs") && strstr(args, " example=1"));
 	void *fast = falcon_fast_console_tree();
 	assert(fast && fast != dt && !fdt_check_full(fast, fdt_totalsize(fast)));
+	check_nand(fast, 80);
 	int fast_chosen = fdt_path_offset(fast, "/chosen");
 	const char *fast_args = fdt_getprop(fast, fast_chosen, "bootargs", NULL);
 	assert(strstr(fast_args, "console=ttyS3,500000n8") && strstr(fast_args, " example=1"));
@@ -187,7 +219,10 @@ int main(int argc, char **argv)
 	assert(fdt_path_offset(dt, "/soc/timer@14000000") >= 0);
 
 	identity = "extracmd=console=ttyS3,9600n8\n";
+	capacity = 512U << 20;
+	limit = 24000000;
 	assert(!falcon_read_identity(identity) && !falcon_load(false, &info) && !falcon_fast_console_tree());
+	check_nand(dt, 24);
 	identity = "platform=srgncity\nmodel=ArkEPassNext R0.5\n";
 	assert(!falcon_read_identity(identity) && !falcon_load(false, &info));
 	assert(!strcmp(fdt_getprop(dt, 0, "model", NULL), "ArkEPassNext R0.5"));
@@ -203,6 +238,14 @@ int main(int argc, char **argv)
 	corrupt_tree = true;
 	assert(!falcon_read_identity(identity) && falcon_load(true, &info) == -41);
 	corrupt_tree = false;
+	slow_spi = true;
+	limit = 80000000;
+	assert(!falcon_read_identity(identity) && !falcon_load(false, &info));
+	check_nand(dt, 40);
+	slow_spi = false;
+	reserved_tail = true;
+	assert(!falcon_read_identity(identity) && falcon_load(false, &info) == -45);
+	reserved_tail = false;
 	identity = "platform=srgncity\nmodel=ArkEPassNext R0.6\n";
 	missing_mixer = true;
 	assert(!falcon_read_identity(identity) && !falcon_load(true, &info));

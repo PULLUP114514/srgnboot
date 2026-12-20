@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
 
+#define NAND_DATA_BASE 0x2740000U
+
 int falcon_nand_init(void);
 const char *falcon_nand_model(void);
+unsigned nand_capacity(void);
+unsigned nand_linux_max_hz(void);
 int falcon_nand_read(unsigned base, unsigned span, unsigned logical,
                      void *dst, unsigned size);
 

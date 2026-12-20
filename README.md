@@ -24,7 +24,7 @@ make -j8 -C srgnboot CROSS_COMPILE=riscv64-linux-gnu- DTC=dtc \
 
 DDR、显示和 CH32 编程的共用源码位于 [boot-common](boot-common/)。
 在已有完整发布镜像的工作树中，`make -j8 -C srgnboot test` 可运行 eGON /
-C8 Logo 边界、充电动画与按键、FIT 装载、触控固件、GPIO I²C 及维护协议测试。
+C8 Logo 边界、充电动画与按键、SPI NAND 模拟、FIT 装载、触控固件、GPIO I²C 及维护协议测试。
 `make -j8 -C srgnboot preview` 使用主机编译器和 FFmpeg 从
 [animation.c](animation.c) 生成十秒预览 `build/preview.mp4`。
 
@@ -39,6 +39,32 @@ make -j8 -C buildroot-next epass-bmc-firmware-rebuild
 ```
 
 发布入口使用 `buildroot-next/output/images/srgnboot.bin`。
+
+## SPI1 NAND
+
+[型号表](nand.c)按 READ ID 匹配 3.3 V、2 KiB 页、每块 64 页、单目标的器件。
+型号后缀和 ID 都要核对。未知 ID 会停止初始化，不能仅按厂商或容量套用配置。
+
+| 厂商 | 128 MiB | 256 MiB | 512 MiB |
+| --- | --- | --- | --- |
+| Macronix | MX35LF1GE4AB | MX35LF2GE4AB、MX35LF2GE4AD | — |
+| Winbond | W25N01GV、W25N01KV | W25N02KV | W25N04KV |
+| HeYangTek | HYF1GQ4UDACAE | HYF2GQ4UAACAE、HYF2GQ4UADCAE（共用 C9 52） | — |
+| GigaDevice | GD5F1GQ4xA、GD5F1GQ4UExxG、GD5F1GQ5UExxG | GD5F2GQ4xA、GD5F2GQ4UExxG、GD5F2GQ5UExxG | GD5F4GQ4xA |
+| XTX | XT26G01A | XT26G02A | — |
+| FORESEE | F35SQA001G | F35SQA002G | — |
+
+首级以 24 MHz 复位、识别并配置片内 ECC 和四线读取。Winbond 使用缓冲读取，首级保留
+50 MHz 上限。其余按表中频率上限对 PLL_PERIPH0 做向上取整的整数分频。例如父时钟
+600 MHz、上限 80 MHz 时取 8 分频，实际为 75 MHz。升频后复核 ID 和配置，失败时回到
+24 MHz 重试。复核只能发现部分通信故障，四线时序仍需用实际板卡做冷热启动和大块读写校验。
+
+[设备树交接](payload.c)在内存里收紧 Linux 的 `spi-max-frequency`，保留原树更低的上限。
+降频回退时 Linux 也限到 24 MHz。仅扩展末尾的标准 `data` 分区，系统镜像和偏移保持一致。
+Linux 还需自己的 SPI NAND 型号和 ECC/OOB 定义。使用
+[HYF2GQ4U](https://img.eecart.com/dev/file/part/spec/HYF2GQ4UAACAE-HeYangTek.pdf)
+时，配套 Buildroot 的 Linux 7.3.9 补丁 0060 提供 `C9 52` 支持。
+独立 FEL 擦除程序使用 `nand_capacity()` 向主机报告块数，每批解锁前重新核对。
 
 ## 正常启动
 

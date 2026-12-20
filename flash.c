@@ -170,7 +170,8 @@ static int usb_start(void)
         if (nand_unlock())
             return -EIO;
         bool scrub = flags & 2;
-        for (unsigned a = scrub ? 0 : 0x2740000; a < 128u << 20; a += ERASE_BYTES) {
+        unsigned end = nand_capacity();
+        for (unsigned a = scrub ? 0 : NAND_DATA_BASE; a < end; a += ERASE_BYTES) {
             int good = nand_good(a);
             if (good < 0 || ((good || scrub) && nand_erase(a) && good))
                 return -EIO;

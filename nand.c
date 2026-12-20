@@ -20,8 +20,10 @@
 #define MBC              (SPI1 + 0x30)
 #define MTC              (SPI1 + 0x34)
 #define BCC              (SPI1 + 0x38)
+#ifndef TXD
 #define TXD              (*(volatile u8 *)(SPI1 + 0x200))
 #define RXD              (*(volatile u8 *)(SPI1 + 0x300))
+#endif
 
 #define CS_HIGH          BIT(7)
 #define EXCHANGE         BIT(31)
@@ -30,12 +32,50 @@
 #define PAGE_SIZE        2048U
 #define PAGES_PER_BLOCK  64U
 #define BLOCK_SIZE       (PAGE_SIZE * PAGES_PER_BLOCK)
-#define BLOCK_COUNT      1024U
+#define MAX_BLOCKS       4096U
 #define CFG              0xb0
 #define STATUS           0xc0
 #define ECC_ENABLE       BIT(4)
 #define QUAD_ENABLE      BIT(0)
 #define WINBOND_BUFFER   BIT(3)
+#define ECC_11_CORRECTED BIT(0)
+#define PLANE_SELECT     BIT(1)
+#define PROBE_HZ         24000000U
+
+struct nand_chip {
+    const char *model;
+    u16 blocks;
+    u8 max_mhz, config, flags, id_len, id[3];
+};
+
+/* All entries use 2 KiB pages, 64 pages per block and one target.
+ * The byte after 9Fh is either address zero or a dummy byte. */
+#define CHIP(name, mib, mhz, cfg, flags, ...) \
+    {#name " " #mib " MiB", ((mib) << 20) / BLOCK_SIZE, mhz, cfg, flags, \
+     sizeof((u8[]){__VA_ARGS__}), {__VA_ARGS__}}
+
+static const struct nand_chip chips[] = {
+    CHIP(MX35LF1GE4AB, 128, 100, QUAD_ENABLE, 0, 0xc2, 0x12),
+    CHIP(MX35LF2GE4AB, 256, 100, QUAD_ENABLE, PLANE_SELECT, 0xc2, 0x22),
+    CHIP(MX35LF2GE4AD, 256, 80, QUAD_ENABLE, 0, 0xc2, 0x26, 0x03),
+    CHIP(W25N01GV, 128, 100, WINBOND_BUFFER, 0, 0xef, 0xaa, 0x21),
+    CHIP(W25N01KV, 128, 80, WINBOND_BUFFER, ECC_11_CORRECTED, 0xef, 0xae, 0x21),
+    CHIP(W25N02KV, 256, 80, WINBOND_BUFFER, ECC_11_CORRECTED, 0xef, 0xaa, 0x22),
+    CHIP(W25N04KV, 512, 80, WINBOND_BUFFER, ECC_11_CORRECTED, 0xef, 0xaa, 0x23),
+    CHIP(HYF1GQ4UDACAE, 128, 80, QUAD_ENABLE, ECC_11_CORRECTED, 0xc9, 0x21),
+    CHIP(HYF2GQ4U, 256, 80, QUAD_ENABLE, ECC_11_CORRECTED, 0xc9, 0x52),
+    CHIP(GD5F1GQ4xA, 128, 50, QUAD_ENABLE, ECC_11_CORRECTED, 0xc8, 0xf1),
+    CHIP(GD5F2GQ4xA, 256, 50, QUAD_ENABLE, ECC_11_CORRECTED, 0xc8, 0xf2),
+    CHIP(GD5F4GQ4xA, 512, 50, QUAD_ENABLE, ECC_11_CORRECTED, 0xc8, 0xf4),
+    CHIP(GD5F1GQ4UExxG, 128, 80, QUAD_ENABLE, ECC_11_CORRECTED, 0xc8, 0xd1),
+    CHIP(GD5F2GQ4UExxG, 256, 80, QUAD_ENABLE, ECC_11_CORRECTED, 0xc8, 0xd2),
+    CHIP(GD5F1GQ5UExxG, 128, 80, QUAD_ENABLE, 0, 0xc8, 0x51),
+    CHIP(GD5F2GQ5UExxG, 256, 80, QUAD_ENABLE, 0, 0xc8, 0x52),
+    CHIP(XT26G01A, 128, 50, QUAD_ENABLE, ECC_11_CORRECTED, 0x0b, 0xe1),
+    CHIP(XT26G02A, 256, 50, QUAD_ENABLE, ECC_11_CORRECTED, 0x0b, 0xe2),
+    CHIP(F35SQA001G, 128, 80, QUAD_ENABLE, 0, 0xcd, 0x71, 0x71),
+    CHIP(F35SQA002G, 256, 80, QUAD_ENABLE, 0, 0xcd, 0x72, 0x72),
+};
 
 enum {
     NAND_TIMEOUT = -1,
@@ -48,8 +88,9 @@ enum {
 
 static u32 tcr;
 static u8 nand_config;
-static const char *nand_model;
-static u32 checked_blocks[BLOCK_COUNT / 32], bad_blocks[BLOCK_COUNT / 32];
+static const struct nand_chip *chip;
+static unsigned linux_max_hz;
+static u32 checked_blocks[MAX_BLOCKS / 32], bad_blocks[MAX_BLOCKS / 32];
 
 static int burst(const u8 *tx, u8 *rx, unsigned count, bool quad)
 {
@@ -114,13 +155,12 @@ static int set_config(u8 value)
     return transaction(command, sizeof(command), NULL, 0, false);
 }
 
-static void set_spi_speed(unsigned parent, unsigned div)
+static void set_spi_speed(unsigned clock, unsigned hz)
 {
     clrbits_le32(SPI1_CLK, BIT(31));
-    writel(BIT(24) | (div - 1), SPI1_CLK);
+    writel(clock, SPI1_CLK);
     setbits_le32(SPI1_CLK, BIT(31));
 
-    unsigned hz = parent / div;
     tcr = BIT(8) | BIT(6) | BIT(2);
     if (hz >= 80000000U)
         tcr |= BIT(11);
@@ -131,11 +171,55 @@ static void set_spi_speed(unsigned parent, unsigned div)
 
 const char *falcon_nand_model(void)
 {
-    return nand_model;
+    return chip ? chip->model : NULL;
+}
+
+unsigned nand_capacity(void)
+{
+    return chip ? chip->blocks * BLOCK_SIZE : 0;
+}
+
+unsigned nand_linux_max_hz(void)
+{
+    return linux_max_hz;
+}
+
+static const struct nand_chip *identify(const u8 id[3])
+{
+    for (unsigned i = 0; i < sizeof(chips) / sizeof(chips[0]); ++i) {
+        const struct nand_chip *c = &chips[i];
+        if (c->id[0] == id[0] && c->id[1] == id[1] &&
+            (c->id_len == 2 || c->id[2] == id[2]))
+            return c;
+    }
+    return NULL;
+}
+
+static int probe(const struct nand_chip **found)
+{
+    const u8 read_id[] = {0x9f, 0};
+    u8 id[3];
+    int rc = transaction(read_id, sizeof(read_id), id, sizeof(id), false);
+    if (rc)
+        return rc;
+    *found = identify(id);
+    return *found ? 0 : NAND_ID;
+}
+
+static int check_chip(const struct nand_chip *expected)
+{
+    const struct nand_chip *found;
+    u8 value;
+    int rc = probe(&found);
+    if (rc || (rc = feature(CFG, &value)))
+        return rc;
+    return found == expected && value == nand_config ? 0 : NAND_CONFIG;
 }
 
 int falcon_nand_init(void)
 {
+    chip = NULL;
+    linux_max_hz = 0;
     /* Leave PD8/9 and the DSI lanes alone. PD10/14/15 need pull-ups. */
     clrsetbits_le32(PD_CFG1, 0xffffff00U, 0x44444400U);
     clrsetbits_le32(PD_DRV1, 0xffffff00U, 0x11111100U);
@@ -148,11 +232,7 @@ int falcon_nand_init(void)
     unsigned p0 = ((pll >> 16) & 7) + 1;
     unsigned m1 = ((pll >> 1) & 1) + 1;
     unsigned parent = 12000000U * n / p0 / m1;
-    unsigned div = DIV_ROUND_UP(parent, 50000000U);
-    if (!div || div > 16)
-        return NAND_CONFIG;
-    writel(BIT(24) | (div - 1), SPI1_CLK);
-    setbits_le32(SPI1_CLK, BIT(31));
+    writel(BIT(31), SPI1_CLK);
     clrbits_le32(SPI_BGR, BIT(17));
     setbits_le32(SPI_BGR, BIT(17) | BIT(1));
 
@@ -166,47 +246,61 @@ int falcon_nand_init(void)
     if (readl_poll_timeout(FCR, value, !(value & FIFO_RESET), 2000))
         return NAND_TIMEOUT;
     /* Discard the TX echo; receive data starts in an empty FIFO. */
-    set_spi_speed(parent, div);
+    set_spi_speed(0, PROBE_HZ);
 
-    const u8 reset[] = {0xff}, read_id[] = {0x9f, 0xff};
-    u8 status, id[3], cfg_readback, read_config;
+    const u8 reset[] = {0xff};
+    const struct nand_chip *found;
+    u8 status;
     int rc = transaction(reset, sizeof(reset), NULL, 0, false);
     if (rc)
         return rc;
     mdelay(2);
-    if ((rc = wait_ready(&status)) ||
-        (rc = transaction(read_id, sizeof(read_id), id, sizeof(id), false)))
+    if ((rc = wait_ready(&status)) || (rc = probe(&found)) ||
+        (rc = feature(CFG, &nand_config)))
         return rc;
-    if (id[0] == 0xc2 && id[1] == 0x12) {
-        nand_model = "MX35LF1GE4AB 128 MiB";
-        read_config = QUAD_ENABLE;
-        set_spi_speed(parent, DIV_ROUND_UP(parent, 100000000U));
-    } else if (id[0] == 0xef && id[1] == 0xaa && id[2] == 0x21) {
-        nand_model = "W25N01GV 128 MiB";
-        read_config = WINBOND_BUFFER;
+    nand_config |= ECC_ENABLE | found->config;
+    if ((rc = set_config(nand_config)) || (rc = check_chip(found)))
+        return rc;
+
+    /* Keep the Winbond boot path at 50 MHz. Linux has its own SPI driver. */
+    unsigned limit = found->max_mhz * 1000000U;
+    unsigned boot_hz = found->config == WINBOND_BUFFER ? min(50000000U, limit) : limit;
+    unsigned div = DIV_ROUND_UP(parent, boot_hz);
+    if (div <= 16 && parent / div > PROBE_HZ) {
+        set_spi_speed(BIT(24) | (div - 1), parent / div);
+        if (check_chip(found)) {
+            set_spi_speed(0, PROBE_HZ);
+            if ((rc = check_chip(found)))
+                return rc;
+            limit = PROBE_HZ;
+        }
     } else {
-        return NAND_ID;
+        limit = PROBE_HZ;
     }
-    if ((rc = feature(CFG, &nand_config)))
-        return rc;
-    nand_config |= ECC_ENABLE | read_config;
-    if ((rc = set_config(nand_config)) || (rc = feature(CFG, &cfg_readback)))
-        return rc;
+    chip = found;
+    linux_max_hz = limit;
     memset(checked_blocks, 0, sizeof(checked_blocks));
     memset(bad_blocks, 0, sizeof(bad_blocks));
-    return cfg_readback == nand_config ? 0 : NAND_CONFIG;
+    return 0;
+}
+
+static unsigned plane_bit(unsigned page)
+{
+    return (chip->flags & PLANE_SELECT) && (page / PAGES_PER_BLOCK & 1) ? BIT(12) : 0;
 }
 
 static int read_page(unsigned page, unsigned column, u8 *dst, unsigned count,
                      bool ecc)
 {
+    column |= plane_bit(page);
     const u8 page_read[] = {0x13, page >> 16, page >> 8, page};
     const u8 cache_read[] = {0x6b, column >> 8, column, 0xff};
     u8 status;
     int rc = transaction(page_read, sizeof(page_read), NULL, 0, false);
     if (rc || (rc = wait_ready(&status)))
         return rc;
-    if (ecc && (status & BIT(5)))
+    if (ecc && (status & BIT(5)) &&
+        (!(status & BIT(4)) || !(chip->flags & ECC_11_CORRECTED)))
         return NAND_ECC;
     return transaction(cache_read, sizeof(cache_read), dst, count, true);
 }
@@ -237,7 +331,7 @@ static int block_is_bad(unsigned block, bool *bad)
 int falcon_nand_read(unsigned base, unsigned span, unsigned logical,
                      void *dst, unsigned size)
 {
-    unsigned capacity = BLOCK_SIZE * BLOCK_COUNT;
+    unsigned capacity = nand_capacity();
     if ((base % BLOCK_SIZE) || (span % BLOCK_SIZE) ||
         base > capacity || span > capacity - base || logical > span ||
         size > span - logical || (!dst && size))
@@ -282,7 +376,7 @@ int nand_unlock(void)
 int nand_good(unsigned offset)
 {
     bool bad;
-    if (offset >= BLOCK_COUNT * BLOCK_SIZE || offset % BLOCK_SIZE)
+    if (offset >= nand_capacity() || offset % BLOCK_SIZE)
         return NAND_RANGE;
     int rc = block_is_bad(offset / BLOCK_SIZE, &bad);
     return rc ? rc : !bad;
@@ -309,7 +403,7 @@ static int execute(u8 opcode, unsigned page, unsigned fail)
 
 int nand_erase(unsigned offset)
 {
-    if (offset >= BLOCK_COUNT * BLOCK_SIZE || offset % BLOCK_SIZE)
+    if (offset >= nand_capacity() || offset % BLOCK_SIZE)
         return NAND_RANGE;
     int rc = write_enable();
     if (rc)
@@ -321,12 +415,12 @@ int nand_erase(unsigned offset)
 
 int nand_program(unsigned offset, const u8 *data)
 {
-    if (offset >= BLOCK_COUNT * BLOCK_SIZE || offset % PAGE_SIZE)
+    if (offset >= nand_capacity() || offset % PAGE_SIZE)
         return NAND_RANGE;
     int rc = write_enable();
     if (rc)
         return rc;
-    const u8 cmd[] = {2, 0, 0};
+    const u8 cmd[] = {2, plane_bit(offset / PAGE_SIZE) >> 8, 0};
     writel(tcr, TCR);
     rc = burst(cmd, NULL, sizeof(cmd), false);
     for (unsigned i = 0; !rc && i < PAGE_SIZE; i += 64)
