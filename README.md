@@ -80,8 +80,12 @@ SPI0 GET 携带 `CHRG` 心跳，保留触控取固件和 UART 协商所需的未
 读取 claim 并写回 106 完成应答，随后恢复使能位、优先级和阈值。
 若重试 16 次后中断仍挂起或收到意外的中断号，
 首级向 BMC 报告开机画面不可用，输出 `FALCON charge-tcon-irq` 并停止本次引导。
-确认无挂起请求后，首级输出 `FALCON charge-to-boot`，按普通开机流程初始化
-NAND、显示 C8 开机画面、预读内核并装载 FIT。
+确认无挂起请求后，首级输出 `FALCON charge-to-boot`，初始化 NAND、显示 C8
+开机画面并预读内核。从充电转为开机时，首级必须先收到 BMC 对开机画面状态的
+有效应答，再检查触控固件和装载 FIT。首次失败后每次等待 50 毫秒再试，合计最多
+8 次。全部失败会输出 `FALCON charge-handoff` 并停止本次引导，避免 Linux 在
+充电断电期限内启动。若 BMC 已收到上报但回包丢失，普通 READY 超时会触发重试。
+若一次上报也没收到，BMC 按最后一次充电心跳的 30 秒期限断电，之后可再次长按开机。
 切换时短暂灭屏，开机画面沿用原有 `verbose` 设置。D1s 不复位，Linux
 沿用设备树中的 `init=/preinit`。首级保留原始 `srgn,bootinfo` 和 `extracmd`，
 充电标记不加入 Linux 的 `bootargs`。FEL 和普通启动入口不变。

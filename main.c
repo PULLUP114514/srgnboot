@@ -345,10 +345,15 @@ void falcon_main(u64 start, unsigned entry_mode)
     falcon_payload_mark("nand-quad");
     display_ready = start_display(dram_mib);
     if (bmc_boot) {
-        /* Retry the charge handoff once if the watchdog switch was not acknowledged. */
+        /* Retry the charge handoff in this SPL. Do not start touch updates
+         * or Linux under an unconfirmed charge power-off deadline. */
         rc = falcon_report_boot_screen(display_ready);
-        if (charging && rc)
+        for (unsigned retry = 1; charging && rc && retry < 8; ++retry) {
+            mdelay(50);
             rc = falcon_report_boot_screen(display_ready);
+        }
+        if (charging && rc)
+            falcon_fail("charge-handoff", rc);
         if (rc)
             falcon_payload_mark("bmc-screen-unacknowledged");
     }

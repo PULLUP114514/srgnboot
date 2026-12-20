@@ -61,6 +61,11 @@ static u64 counter_ticks(void) { return now; }
 static jmp_buf powered_off;
 static int power_step;
 static void mdelay(unsigned ms) {
+    if (power_step < 0) {
+        assert(ms == 50);
+        now += ms * 24000;
+        return;
+    }
     assert(ms == 400);
     if (power_step == 5) longjmp(powered_off, 1);
     assert(power_step == 3 || power_step == 4);
@@ -69,11 +74,33 @@ static void mdelay(unsigned ms) {
         source = source[:source.index("int falcon_spi_init")] + """
 static int spi_transfer(const u8 *out, u8 *in);
 """ + source[source.index("#define RUNTIME_MAGIC"):]
+        main = (SRC / "main.c").read_text()
+        handoff = main[main.index("    if (bmc_boot) {", main.index("    display_ready = start_display(")):
+                       main.index("    int touch_rc =")]
         source += """
 static struct runtime_frame last_reply;
 static int uart_mode;
 static unsigned uart_requests;
 static const char *screen_command;
+enum loss { DROP_GET, DROP_COMMAND, DROP_ACK };
+static enum loss loss;
+static unsigned drop_count, queries, delivered, warnings;
+static jmp_buf stopped;
+
+void falcon_fail(const char *stage, int rc) {
+    assert(!strcmp(stage, "charge-handoff") && rc < 0);
+    longjmp(stopped, 1);
+}
+void falcon_payload_mark(const char *stage) {
+    assert(!strcmp(stage, "bmc-screen-unacknowledged"));
+    ++warnings;
+}
+static bool can_load(bool bmc_boot, bool charging, bool display_ready) {
+    int rc;
+    if (setjmp(stopped)) return false;
+""" + handoff + """
+    return true;
+}
 
 static int spi_transfer(const u8 *out, u8 *in) {
     const struct runtime_frame *q = (const void *)out;
@@ -105,9 +132,16 @@ static int spi_transfer(const u8 *out, u8 *in) {
         last_reply.reserved[3] = 73;
     } else if (q->op == 1) {
         assert(!q->epoch && !q->result_or_length);
+        if (screen_command && ++queries <= drop_count && loss == DROP_GET)
+            return -EIO;
     } else {
         assert(q->op == 4 && q->epoch == 123 && q->result_or_length == strlen(q->data));
-        if (screen_command) assert(!strcmp(q->data, screen_command));
+        if (screen_command) {
+            assert(!strcmp(q->data, screen_command));
+            if (queries <= drop_count && loss == DROP_COMMAND) return -EIO;
+            ++delivered;
+            if (queries <= drop_count && loss == DROP_ACK) ++last_reply.seq;
+        }
         else strcpy(last_reply.data, "500000");
         if (!strcmp(q->data, "boot-uart-probe") && uart_mode == 1)
             last_reply.result_or_length = 2;
@@ -153,6 +187,23 @@ int main(void) {
         uart_mode = 4;
         uart_requests = 0;
         assert(falcon_report_boot_screen(lit) == -ETIMEDOUT && uart_requests == 1);
+        uart_mode = 0;
+        for (loss = DROP_GET; loss <= DROP_ACK; ++loss) {
+            for (drop_count = 0; drop_count <= 8; ++drop_count) {
+                queries = delivered = warnings = 0;
+                bool load = can_load(true, true, lit);
+                assert(load == (drop_count < 8) && !warnings);
+                assert(queries == (load ? drop_count + 1 : 8));
+                assert(delivered == (loss == DROP_ACK ? queries : (unsigned)load));
+                printf("charge lit=%u loss=%d dropped=%u attempts=%u delivered=%u load=%d\\n",
+                       lit, loss, drop_count, queries, delivered, load);
+            }
+        }
+        queries = delivered = warnings = 0;
+        loss = DROP_COMMAND;
+        assert(can_load(true, false, lit) && queries == 1 && warnings == 1);
+        assert(can_load(false, false, lit) && queries == 1 && warnings == 1);
+        drop_count = 0;
     }
     return 0;
 }
